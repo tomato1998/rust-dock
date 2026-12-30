@@ -393,7 +393,8 @@ impl DockRuntime {
         let drag_bottom_reserve = label_reserve.max(58.0 * s) + 32.0 * s;
 
         let groups = self.config.all_groups();
-        let group_bar_h = if groups.is_empty() { 0.0 } else { 26.0 * s };
+        let show_bar = self.config.dock.show_group_bar && !groups.is_empty();
+        let group_bar_h = if show_bar { 26.0 * s } else { 0.0 };
 
         let visible = self.visible_item_indices();
 
@@ -424,7 +425,7 @@ impl DockRuntime {
         let tab_gap = 6.0 * s;
         let mut tab_widths = Vec::new();
         let mut total_tabs_w = 0.0f32;
-        if !groups.is_empty() {
+        if show_bar {
             let all_w = estimate_tab_width("全部", s);
             tab_widths.push((String::new(), "全部".to_string(), all_w));
             total_tabs_w += all_w;
@@ -939,6 +940,9 @@ mod tests {
 
         assert!(rt.cycle_group(-1));
         assert_eq!(rt.config.dock.active_group, "");
+
+        rt.config.dock.show_group_bar = false;
+        assert!(rt.compute_layout().group_tabs.is_empty());
     }
 
     #[test]

@@ -490,47 +490,83 @@ pub fn create_app_hicon(size: i32) -> HICON {
         }
 
         let slice = std::slice::from_raw_parts_mut(bits as *mut u8, (s * s * 4) as usize);
+        let aa = 1.8 / s as f32;
+        let sd_rbox = |px: f32, py: f32, bx: f32, by: f32, r: f32| -> f32 {
+            let qx = px.abs() - bx + r;
+            let qy = py.abs() - by + r;
+            qx.max(0.0).hypot(qy.max(0.0)) + qx.max(qy).min(0.0) - r
+        };
+        let blend = |dst: &mut (f32, f32, f32, f32), sr: f32, sg: f32, sb: f32, sa: f32| {
+            let sa = sa.clamp(0.0, 1.0);
+            let oa = sa + dst.3 * (1.0 - sa);
+            if oa > 1e-5 {
+                dst.0 = (sr * sa + dst.0 * dst.3 * (1.0 - sa)) / oa;
+                dst.1 = (sg * sa + dst.1 * dst.3 * (1.0 - sa)) / oa;
+                dst.2 = (sb * sa + dst.2 * dst.3 * (1.0 - sa)) / oa;
+                dst.3 = oa;
+            }
+        };
+        struct TileSpec {
+            cx: f32,
+            cy: f32,
+            hs: f32,
+            r: f32,
+            top_c: (f32, f32, f32),
+            bot_c: (f32, f32, f32),
+        }
+        let tiles = [
+            TileSpec { cx: -0.44, cy: 0.02, hs: 0.20, r: 0.08, top_c: (0.99, 0.45, 0.42), bot_c: (0.94, 0.27, 0.42) },
+            TileSpec { cx: 0.00, cy: -0.10, hs: 0.25, r: 0.10, top_c: (0.29, 0.78, 1.00), bot_c: (0.14, 0.42, 0.96) },
+            TileSpec { cx: 0.44, cy: 0.02, hs: 0.20, r: 0.08, top_c: (0.23, 0.87, 0.65), bot_c: (0.06, 0.62, 0.56) },
+        ];
+
         for y in 0..s {
             let ny = (y as f32 + 0.5) / s as f32 * 2.0 - 1.0;
             for x in 0..s {
                 let nx = (x as f32 + 0.5) / s as f32 * 2.0 - 1.0;
-                let qx = nx.abs() - 0.56;
-                let qy = ny.abs() - 0.56;
-                let d = qx.max(0.0).hypot(qy.max(0.0)) + qx.max(qy).min(0.0) - 0.30;
-                let aa = 2.0 / s as f32;
-                let a = (1.0 - ((d + aa) / (aa * 2.0))).clamp(0.0, 1.0);
+                let mut col = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
 
-                // Dark slate background with top cyan dock pill and center dot
-                let mut r = 24.0 + (12.0 - 24.0) * ((ny + 1.0) * 0.5);
-                let mut g = 34.0 + (18.0 - 34.0) * ((ny + 1.0) * 0.5);
-                let mut b = 56.0 + (32.0 - 56.0) * ((ny + 1.0) * 0.5);
+                let d_bg = sd_rbox(nx, ny, 0.90, 0.90, 0.42);
+                let a_bg = (1.0 - ((d_bg + aa) / (aa * 2.0))).clamp(0.0, 1.0);
+                if a_bg > 0.0 {
+                    let t = ((ny + 1.0) * 0.5).clamp(0.0, 1.0);
+                    blend(
+                        &mut col,
+                        0.14 + (0.05 - 0.14) * t,
+                        0.19 + (0.07 - 0.19) * t,
+                        0.30 + (0.14 - 0.30) * t,
+                        a_bg,
+                    );
+                }
 
-                // Top cyan bar
-                let bqx = nx.abs() - 0.44;
-                let bqy = (ny + 0.42).abs() - 0.04;
-                let d_bar = bqx.max(0.0).hypot(bqy.max(0.0)) + bqx.max(bqy).min(0.0) - 0.12;
-                let bar_a = (1.0 - ((d_bar + aa) / (aa * 2.0))).clamp(0.0, 1.0);
-                r = r * (1.0 - bar_a) + 56.0 * bar_a;
-                g = g * (1.0 - bar_a) + 196.0 * bar_a;
-                b = b * (1.0 - bar_a) + 250.0 * bar_a;
+                // Translucent glass dock shelf
+                let d_bar = sd_rbox(nx, ny - 0.26, 0.72, 0.17, 0.16);
+                let a_bar = (1.0 - ((d_bar + aa) / (aa * 2.0))).clamp(0.0, 1.0) * a_bg;
+                if a_bar > 0.0 {
+                    blend(&mut col, 0.78, 0.88, 1.0, a_bar * 0.32);
+                }
 
-                // Stylized white rocket triangle below bar
-                let ry = ny - 0.16;
-                if (-0.36..=0.38).contains(&ry) {
-                    let t = (ry + 0.36) / 0.74;
-                    let half = 0.28 * t.powf(0.7);
-                    let d_tri = nx.abs() - half;
-                    let tri_a = (1.0 - ((d_tri + aa) / (aa * 2.0))).clamp(0.0, 1.0);
-                    r = r * (1.0 - tri_a) + 240.0 * tri_a;
-                    g = g * (1.0 - tri_a) + 248.0 * tri_a;
-                    b = b * (1.0 - tri_a) + 255.0 * tri_a;
+                // Three glossy Dock app tiles (center popped larger)
+                for tile in &tiles {
+                    let d_ic = sd_rbox(nx - tile.cx, ny - tile.cy, tile.hs, tile.hs, tile.r);
+                    let a_ic = (1.0 - ((d_ic + aa) / (aa * 2.0))).clamp(0.0, 1.0) * a_bg;
+                    if a_ic > 0.0 {
+                        let it = ((ny - (tile.cy - tile.hs)) / (tile.hs * 2.0)).clamp(0.0, 1.0);
+                        blend(
+                            &mut col,
+                            tile.top_c.0 + (tile.bot_c.0 - tile.top_c.0) * it,
+                            tile.top_c.1 + (tile.bot_c.1 - tile.top_c.1) * it,
+                            tile.top_c.2 + (tile.bot_c.2 - tile.top_c.2) * it,
+                            a_ic,
+                        );
+                    }
                 }
 
                 let idx = ((y * s + x) * 4) as usize;
-                slice[idx] = b.clamp(0.0, 255.0) as u8;
-                slice[idx + 1] = g.clamp(0.0, 255.0) as u8;
-                slice[idx + 2] = r.clamp(0.0, 255.0) as u8;
-                slice[idx + 3] = (a * 255.0).clamp(0.0, 255.0) as u8;
+                slice[idx] = (col.2.clamp(0.0, 1.0) * 255.0) as u8;
+                slice[idx + 1] = (col.1.clamp(0.0, 1.0) * 255.0) as u8;
+                slice[idx + 2] = (col.0.clamp(0.0, 1.0) * 255.0) as u8;
+                slice[idx + 3] = (col.3.clamp(0.0, 1.0) * 255.0) as u8;
             }
         }
 

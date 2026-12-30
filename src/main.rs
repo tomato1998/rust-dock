@@ -17,7 +17,14 @@ use config::{resolve_config_path, AppConfig};
 use gdiplus::GdiPlusGuard;
 use std::path::PathBuf;
 use std::ptr;
+use std::sync::atomic::{AtomicBool, Ordering};
 use win_util::to_wide;
+
+static RELAUNCH_REQUESTED: AtomicBool = AtomicBool::new(false);
+
+pub fn request_relaunch() {
+    RELAUNCH_REQUESTED.store(true, Ordering::SeqCst);
+}
 use window::DockApp;
 use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, ERROR_ALREADY_EXISTS};
 use windows_sys::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
@@ -118,7 +125,7 @@ fn main() {
     };
 
     let config = AppConfig::load_or_create(&cfg_path);
-    let _app = match DockApp::create(cfg_path, config) {
+    let _app = match DockApp::create(cfg_path.clone(), config) {
         Ok(app) => app,
         Err(_) => {
             if com_hr >= 0 {
@@ -146,5 +153,16 @@ fn main() {
     }
     if !mutex.is_null() {
         unsafe { CloseHandle(mutex) };
+    }
+
+    if RELAUNCH_REQUESTED.load(Ordering::SeqCst) {
+        if let Ok(exe) = std::env::current_exe() {
+            let args = if let Some(ref custom) = cli.config_path {
+                format!("--config \"{}\"", custom.display())
+            } else {
+                String::new()
+            };
+            let _ = win_util::shell_open(&exe.to_string_lossy(), &args, "");
+        }
     }
 }

@@ -1,21 +1,18 @@
-use crate::autostart::{is_autostart_enabled, set_autostart};
-use crate::config::{parse_hotkey, AppConfig, DockItem, ItemKind};
+use crate::config::{parse_hotkey, AppConfig, ItemKind};
 use crate::dock::{DockRuntime, DragState, HideState, DRAG_START_THRESHOLD_PX};
 use crate::gdiplus::LayeredSurface;
 use crate::icon::create_app_hicon;
 use crate::item_editor::{self, EditedItemPayload, WM_ITEM_EDITED, WM_ITEM_EDITOR_CLOSED};
 use crate::render::render_dock;
+use crate::request_relaunch;
 use crate::settings_ui::{
-    self, ACTION_EXPORT, ACTION_IMPORT, ACTION_RESET, WM_SETTINGS_ACTION, WM_SETTINGS_APPLY,
-    WM_SETTINGS_CLOSED,
+    self, ACTION_EXPORT, ACTION_IMPORT, ACTION_OPEN_CONFIG, ACTION_RELOAD_CONFIG, ACTION_RESET,
+    ACTION_RESTART, ACTION_TOGGLE_SHOW, WM_SETTINGS_ACTION, WM_SETTINGS_APPLY, WM_SETTINGS_CLOSED,
 };
 use crate::shortcut::item_from_dropped_path;
 use crate::tray::{
-    pick_export_path, pick_import_path, show_context_menu, TrayIcon, CMD_ADD_SEPARATOR, CMD_EXIT,
-    CMD_EXPORT_CONFIG, CMD_GROUP_SWITCH_BASE, CMD_IMPORT_CONFIG, CMD_ITEM_EDIT,
-    CMD_ITEM_GROUP_BASE, CMD_ITEM_LOCATION, CMD_ITEM_OPEN, CMD_ITEM_REMOVE, CMD_OPEN_CONFIG,
-    CMD_OPEN_SETTINGS, CMD_RELOAD_CONFIG, CMD_TOGGLE_AUTOSTART, CMD_TOGGLE_AUTO_HIDE,
-    CMD_TOGGLE_DESKTOP_ONLY, CMD_TOGGLE_LOCK, CMD_TOGGLE_SHOW, CMD_TOGGLE_TOP_MOST, WM_TRAYICON,
+    pick_export_path, pick_import_path, show_dock_menu, show_tray_menu, TrayIcon, CMD_EXIT,
+    CMD_ITEM_EDIT, CMD_ITEM_LOCATION, CMD_ITEM_OPEN, CMD_OPEN_SETTINGS, CMD_RESTART, WM_TRAYICON,
 };
 use crate::win_util::{
     from_wide, get_monitor_rect, get_tick_ms, get_time_sec, is_desktop_at_top_edge,
@@ -194,7 +191,6 @@ impl DockApp {
         }
         if self.runtime.config.dock.desktop_only_hover {
             if is_left_mouse_down() {
-                // Allow dragging files/shortcuts from Explorer to the top edge on non-fullscreen windows
                 return true;
             }
             return is_desktop_at_top_edge(self.runtime.monitor_rect, cursor_x, &own);
@@ -289,8 +285,6 @@ impl DockApp {
                     return;
                 }
                 let can_wake = self.can_hover_wake_now(pt.x);
-                // Completely hide the layered window when another app is active/maximized
-                // so the top trigger strip never steals clicks from browser tabs or titlebars.
                 self.set_suppressed(!can_wake);
                 if can_wake && self.runtime.is_cursor_in_trigger_zone(&layout, pt.x, pt.y) {
                     self.runtime.show();
@@ -298,8 +292,6 @@ impl DockApp {
                 }
             }
             HideState::Showing | HideState::Visible => {
-                // Immediately tuck away if a fullscreen/maximized window takes over
-                // (unless explicitly summoned via global hotkey or Settings is open).
                 if !self.runtime.hotkey_pinned
                     && self.settings_hwnd.is_null()
                     && self.runtime.config.dock.auto_hide
@@ -312,7 +304,6 @@ impl DockApp {
                 }
 
                 if self.runtime.is_cursor_over_active_dock(&layout, pt.x, pt.y) {
-                    // Once cursor enters a hotkey-summoned dock, hand back to normal auto-hide
                     self.runtime.hotkey_pinned = false;
                 } else {
                     if self.runtime.hover_x.is_some() || self.runtime.hovered_index.is_some() {
@@ -391,6 +382,7 @@ impl DockApp {
 
         if added_any {
             self.save_config();
+            self.sync_settings_ui();
             self.set_suppressed(false);
             self.runtime.show();
             self.ensure_anim_timer();
@@ -494,6 +486,7 @@ impl DockApp {
                 self.runtime.remove_item(drag.item_index);
             }
             self.save_config();
+            self.sync_settings_ui();
             self.ensure_anim_timer();
             self.redraw();
             return;
@@ -519,6 +512,7 @@ impl DockApp {
         self.settings_hwnd = settings_ui::open_or_focus(
             self.settings_hwnd,
             self.hwnd,
+            &self.config_path,
             &self.runtime.config,
             self.runtime.dpi_scale,
         );
@@ -581,59 +575,19 @@ impl DockApp {
         }
     }
 
-    fn handle_context_menu(&mut self, clicked_item: Option<usize>) {
+    fn do_restart(&mut self) {
+        self.save_config();
+        request_relaunch();
+        unsafe { DestroyWindow(self.hwnd) };
+    }
+
+    fn handle_dock_menu(&mut self, clicked_item: Option<usize>) {
         self.runtime.menu_open = true;
-        let is_visible = self.runtime.slide_progress > 0.2;
         let is_app = clicked_item
             .and_then(|idx| self.runtime.config.items.get(idx))
             .is_some_and(|i| i.kind == ItemKind::App);
-        let groups = self.runtime.config.all_groups();
-        let item_group = clicked_item
-            .and_then(|idx| self.runtime.config.items.get(idx))
-            .map(|i| i.group.clone())
-            .unwrap_or_default();
-
-        let cmd = show_context_menu(
-            self.hwnd,
-            &self.runtime.config.dock,
-            is_visible,
-            is_app,
-            &groups,
-            &item_group,
-        );
+        let cmd = show_dock_menu(self.hwnd, is_app);
         self.runtime.menu_open = false;
-
-        if (CMD_GROUP_SWITCH_BASE..CMD_ITEM_GROUP_BASE).contains(&cmd) {
-            let offset = (cmd - CMD_GROUP_SWITCH_BASE) as usize;
-            let next_group = if offset == 0 {
-                String::new()
-            } else {
-                groups.get(offset - 1).cloned().unwrap_or_default()
-            };
-            self.runtime.set_active_group(&next_group);
-            self.save_config();
-            self.sync_settings_ui();
-            self.redraw();
-            return;
-        }
-
-        if (CMD_ITEM_GROUP_BASE..CMD_ITEM_GROUP_BASE + 100).contains(&cmd) {
-            if let Some(idx) = clicked_item {
-                let offset = (cmd - CMD_ITEM_GROUP_BASE) as usize;
-                let target_group = if offset == 0 {
-                    String::new()
-                } else {
-                    groups.get(offset - 1).cloned().unwrap_or_default()
-                };
-                if let Some(item) = self.runtime.config.items.get_mut(idx) {
-                    item.group = target_group;
-                    self.save_config();
-                    self.sync_settings_ui();
-                    self.redraw();
-                }
-            }
-            return;
-        }
 
         match cmd {
             CMD_ITEM_OPEN => {
@@ -661,92 +615,22 @@ impl DockApp {
                     }
                 }
             }
-            CMD_ITEM_REMOVE => {
-                if let Some(idx) = clicked_item {
-                    self.runtime.remove_item(idx);
-                    self.save_config();
-                    self.redraw();
-                }
-            }
             CMD_OPEN_SETTINGS => self.open_settings(),
-            CMD_TOGGLE_SHOW => {
-                if self.runtime.slide_progress > 0.2 {
-                    self.runtime.force_hide();
-                } else {
-                    self.runtime.hotkey_pinned = true;
-                    self.set_suppressed(false);
-                    self.runtime.show();
-                }
-                self.ensure_anim_timer();
-            }
-            CMD_TOGGLE_AUTO_HIDE => {
-                let next = !self.runtime.config.dock.auto_hide;
-                self.runtime.config.dock.auto_hide = next;
-                if !next {
-                    self.set_suppressed(false);
-                    self.runtime.show();
-                }
-                self.save_config();
-                self.sync_settings_ui();
-                self.ensure_anim_timer();
-            }
-            CMD_TOGGLE_DESKTOP_ONLY => {
-                self.runtime.config.dock.desktop_only_hover =
-                    !self.runtime.config.dock.desktop_only_hover;
-                self.save_config();
-                self.sync_settings_ui();
-            }
-            CMD_TOGGLE_TOP_MOST => {
-                self.runtime.config.dock.always_on_top = !self.runtime.config.dock.always_on_top;
-                self.apply_topmost();
-                self.save_config();
-                self.sync_settings_ui();
-            }
-            CMD_TOGGLE_LOCK => {
-                self.runtime.config.dock.lock_items = !self.runtime.config.dock.lock_items;
-                self.save_config();
-                self.sync_settings_ui();
-            }
-            CMD_TOGGLE_AUTOSTART => {
-                let target = !is_autostart_enabled();
-                if let Err(err) = set_autostart(target) {
-                    show_message(self.hwnd, "RustDock", &err, true);
-                }
-                self.sync_settings_ui();
-            }
-            CMD_ADD_SEPARATOR => {
-                let insert_at = clicked_item
-                    .map(|i| i + 1)
-                    .unwrap_or(self.runtime.config.items.len());
-                let mut sep = DockItem::separator();
-                sep.group = self.runtime.config.dock.active_group.clone();
-                self.runtime.insert_item(insert_at, sep);
-                self.save_config();
-                self.redraw();
-            }
-            CMD_EXPORT_CONFIG => self.do_export_config(),
-            CMD_IMPORT_CONFIG => self.do_import_config(),
-            CMD_OPEN_CONFIG => {
-                if !self.config_path.exists() {
-                    self.save_config();
-                }
-                let path_str = self.config_path.to_string_lossy().to_string();
-                shell_open(&path_str, "", "");
-            }
-            CMD_RELOAD_CONFIG => match AppConfig::load_from_path(&self.config_path) {
-                Ok(cfg) => {
-                    let mon_rect = get_monitor_rect(cfg.dock.monitor);
-                    self.runtime.apply_config(cfg, mon_rect, true);
-                    self.apply_topmost();
-                    self.sync_hotkey();
-                    self.sync_settings_ui();
-                    self.redraw();
-                }
-                Err(err) => show_message(self.hwnd, "RustDock 重载失败", &err, true),
+            _ => {}
+        }
+    }
+
+    fn handle_tray_menu(&mut self) {
+        self.runtime.menu_open = true;
+        let cmd = show_tray_menu(self.hwnd);
+        self.runtime.menu_open = false;
+
+        match cmd {
+            CMD_OPEN_SETTINGS => self.open_settings(),
+            CMD_RESTART => self.do_restart(),
+            CMD_EXIT => unsafe {
+                DestroyWindow(self.hwnd);
             },
-            CMD_EXIT => {
-                unsafe { DestroyWindow(self.hwnd) };
-            }
             _ => {}
         }
     }
@@ -794,9 +678,6 @@ unsafe extern "system" fn wnd_proc(
         return DefWindowProcW(hwnd, msg, wparam, lparam);
     }
 
-    // Handle WM_LBUTTONUP before borrowing `&mut DockApp` because `ReleaseCapture()`
-    // synchronously dispatches `WM_CAPTURECHANGED` on the same thread. Taking `drag_state`
-    // first ensures it is not wiped out before removal runs and avoids aliasing UB.
     if msg == WM_LBUTTONUP {
         let lx = signed_loword(lparam);
         let ly = signed_hiword(lparam);
@@ -858,15 +739,17 @@ unsafe extern "system" fn wnd_proc(
             let clicked = app
                 .runtime
                 .hit_test_slot(&layout, signed_loword(lparam), signed_hiword(lparam));
-            app.handle_context_menu(clicked);
+            app.handle_dock_menu(clicked);
             0
         }
         WM_SETTINGS_APPLY => {
             if lparam != 0 {
                 let cfg = (*(lparam as *const AppConfig)).clone();
                 let reload_and_save = wparam != 0;
+                let items_changed = cfg.items != app.runtime.config.items;
                 let mon_rect = get_monitor_rect(cfg.dock.monitor);
-                app.runtime.apply_config(cfg, mon_rect, reload_and_save);
+                app.runtime
+                    .apply_config(cfg, mon_rect, reload_and_save || items_changed);
                 app.apply_topmost();
                 app.sync_hotkey();
                 app.set_suppressed(false);
@@ -883,6 +766,32 @@ unsafe extern "system" fn wnd_proc(
             match wparam {
                 ACTION_EXPORT => app.do_export_config(),
                 ACTION_IMPORT => app.do_import_config(),
+                ACTION_OPEN_CONFIG => {
+                    if !app.config_path.exists() {
+                        app.save_config();
+                    }
+                    let path_str = app.config_path.to_string_lossy().to_string();
+                    shell_open(&path_str, "", "");
+                }
+                ACTION_RELOAD_CONFIG => match AppConfig::load_from_path(&app.config_path) {
+                    Ok(cfg) => {
+                        let mon_rect = get_monitor_rect(cfg.dock.monitor);
+                        app.runtime.apply_config(cfg, mon_rect, true);
+                        app.apply_topmost();
+                        app.sync_hotkey();
+                        app.sync_settings_ui();
+                        app.redraw();
+                    }
+                    Err(err) => {
+                        let owner = if !app.settings_hwnd.is_null() {
+                            app.settings_hwnd
+                        } else {
+                            app.hwnd
+                        };
+                        show_message(owner, "RustDock 重载失败", &err, true);
+                    }
+                },
+                ACTION_TOGGLE_SHOW => app.handle_hotkey(),
                 ACTION_RESET => {
                     let mut reset = AppConfig::default_starter();
                     reset.items = app.runtime.config.items.clone();
@@ -898,6 +807,7 @@ unsafe extern "system" fn wnd_proc(
                     app.ensure_anim_timer();
                     app.redraw();
                 }
+                ACTION_RESTART => app.do_restart(),
                 _ => {}
             }
             0
@@ -932,7 +842,7 @@ unsafe extern "system" fn wnd_proc(
             let event = (lparam & 0xFFFF) as u32;
             match event {
                 windows_sys::Win32::UI::WindowsAndMessaging::WM_RBUTTONUP => {
-                    app.handle_context_menu(None);
+                    app.handle_tray_menu();
                 }
                 windows_sys::Win32::UI::WindowsAndMessaging::WM_LBUTTONUP => {
                     app.handle_hotkey();

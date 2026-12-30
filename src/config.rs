@@ -21,6 +21,7 @@ pub struct DockSettings {
     pub hotkey_enabled: bool,
     pub hotkey: String,
     pub active_group: String,
+    pub show_group_bar: bool,
     pub groups: Vec<String>,
     pub monitor: usize,
     pub trigger_height: i32,
@@ -81,6 +82,7 @@ impl Default for DockSettings {
             hotkey_enabled: true,
             hotkey: "Alt+Space".to_string(),
             active_group: String::new(),
+            show_group_bar: true,
             groups: Vec::new(),
             monitor: 0,
             trigger_height: 4,
@@ -260,6 +262,28 @@ impl AppConfig {
         }
     }
 
+    pub fn rename_group(&mut self, old_name: &str, new_name: &str) {
+        let old_t = old_name.trim();
+        let new_t = new_name.trim();
+        if old_t.is_empty() || new_t.is_empty() || old_t == new_t {
+            return;
+        }
+        for g in &mut self.dock.groups {
+            if g.trim() == old_t {
+                *g = new_t.to_string();
+            }
+        }
+        for item in &mut self.items {
+            if item.group.trim() == old_t {
+                item.group = new_t.to_string();
+            }
+        }
+        if self.dock.active_group == old_t {
+            self.dock.active_group = new_t.to_string();
+        }
+        self.sanitize();
+    }
+
     pub fn to_commented_toml(&self) -> Result<String, String> {
         let body = toml::to_string_pretty(self).map_err(|e| format!("序列化配置失败: {e}"))?;
         let header = "\
@@ -275,6 +299,7 @@ impl AppConfig {
 #   hotkey_enabled      = true        # 启用全局快捷键弹出/隐藏
 #   hotkey              = \"Alt+Space\" # 全局快捷键
 #   groups              = []          # 自定义分组名称列表
+#   show_group_bar      = true        # 是否在 Dock 顶部显示分组切换条
 #   active_group        = \"\"          # 当前显示分组（空 = 全部）
 #   monitor             = 0           # 显示器索引（0 为主屏）
 #   trigger_height      = 4           # 顶部唤醒热区高度 (px)
@@ -523,7 +548,10 @@ mod tests {
         cfg.dock.active_group = "办公".to_string();
         cfg.sanitize();
         assert_eq!(cfg.all_groups(), vec!["办公".to_string(), "开发".to_string()]);
-        cfg.remove_group("办公");
+        cfg.rename_group("办公", "工作");
+        assert_eq!(cfg.items[0].group, "工作");
+        assert_eq!(cfg.dock.active_group, "工作");
+        cfg.remove_group("工作");
         assert!(cfg.items[0].group.is_empty());
         assert!(cfg.dock.active_group.is_empty());
     }
@@ -553,6 +581,7 @@ opacity = 215
         assert!(!cfg.appearance.show_border);
         assert!(cfg.appearance.hover_zoom_enabled);
         assert!(cfg.dock.desktop_only_hover);
+        assert!(cfg.dock.show_group_bar);
         assert!(cfg.dock.hotkey_enabled);
         assert_eq!(cfg.dock.hotkey, "Alt+Space");
     }
