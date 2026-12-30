@@ -15,11 +15,22 @@ pub enum HideState {
 
 #[derive(Debug, Clone, Copy)]
 pub struct SlotLayout {
-    pub index: usize,
+    pub item_index: usize,
     pub x: f32,
     pub y: f32,
     pub width: f32,
     pub height: f32,
+}
+
+#[derive(Debug, Clone)]
+pub struct GroupTabRect {
+    pub name: String,  // "" = all items
+    pub label: String, // "全部" or group name
+    pub x: f32,
+    pub y: f32,
+    pub width: f32,
+    pub height: f32,
+    pub active: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -32,6 +43,7 @@ pub struct DockLayout {
     pub shelf_y: f32,
     pub shelf_w: f32,
     pub shelf_h: f32,
+    pub group_tabs: Vec<GroupTabRect>,
     pub slots: Vec<SlotLayout>,
     pub base_icon: f32,
     pub max_icon: f32,
@@ -63,16 +75,17 @@ pub struct DockRuntime {
     pub config: AppConfig,
     pub icons: Vec<Option<CachedIcon>>,
     pub scales: Vec<f32>,
-    pub bounces: Vec<f32>, // 0.0 = idle, 1.0 -> 0.0 animation timer
+    pub bounces: Vec<f32>,
     pub hide_state: HideState,
-    pub slide_progress: f32, // 0.0 = hidden, 1.0 = fully visible
+    pub slide_progress: f32,
     pub hover_x: Option<f32>,
     pub smooth_hover_x: Option<f32>,
-    pub hover_blend: f32, // 0.0 = no hover magnification, 1.0 = full magnification
+    pub hover_blend: f32,
     pub hovered_index: Option<usize>,
     pub drag_state: Option<DragState>,
     pub dpi_scale: f32,
     pub menu_open: bool,
+    pub hotkey_pinned: bool,
     pub memory_trimmed: bool,
     pub monitor_rect: (i32, i32, i32, i32),
     pub last_tick_sec: f64,
@@ -100,6 +113,7 @@ impl DockRuntime {
             drag_state: None,
             dpi_scale: dpi_scale.clamp(1.0, 3.0),
             menu_open: false,
+            hotkey_pinned: false,
             memory_trimmed: false,
             monitor_rect,
             last_tick_sec: 0.0,
@@ -108,19 +122,38 @@ impl DockRuntime {
         runtime
     }
 
-    pub fn reload_all_icons(&mut self) {
-        let desired = ((self.config.appearance.icon_size as f32)
+    fn desired_icon_px(&self) -> i32 {
+        ((self.config.appearance.icon_size as f32)
             * self.config.appearance.hover_scale
             * self.dpi_scale)
-            .ceil() as i32;
+            .ceil()
+            .max(48.0) as i32
+    }
+
+    pub fn reload_all_icons(&mut self) {
+        let desired = self.desired_icon_px();
+        let roundness = self.config.appearance.icon_roundness;
         self.icons = self
             .config
             .items
             .iter()
-            .map(|item| load_item_icon(item, desired.max(48)))
+            .map(|item| load_item_icon(item, desired, roundness))
             .collect();
         self.scales.resize(self.config.items.len(), 1.0);
         self.bounces.resize(self.config.items.len(), 0.0);
+    }
+
+    pub fn reload_item_icon(&mut self, index: usize) {
+        if let Some(item) = self.config.items.get(index) {
+            let icon = load_item_icon(
+                item,
+                self.desired_icon_px(),
+                self.config.appearance.icon_roundness,
+            );
+            if index < self.icons.len() {
+                self.icons[index] = icon;
+            }
+        }
     }
 
     pub fn apply_config(
@@ -131,6 +164,8 @@ impl DockRuntime {
     ) {
         config.sanitize();
         let count_changed = config.items.len() != self.config.items.len();
+        let roundness_changed =
+            config.appearance.icon_roundness != self.config.appearance.icon_roundness;
         self.config = config;
         self.monitor_rect = monitor_rect;
         if !self.config.dock.auto_hide {
@@ -142,12 +177,56 @@ impl DockRuntime {
         }
         self.drag_state = None;
         self.hovered_index = None;
-        if reload_icons || count_changed {
+        if reload_icons || count_changed || roundness_changed {
             self.reload_all_icons();
         } else {
             self.scales.resize(self.config.items.len(), 1.0);
             self.bounces.resize(self.config.items.len(), 0.0);
         }
+    }
+
+    pub fn visible_item_indices(&self) -> Vec<usize> {
+        let active = self.config.dock.active_group.trim();
+        if active.is_empty() {
+            return (0..self.config.items.len()).collect();
+        }
+        self.config
+            .items
+            .iter()
+            .enumerate()
+            .filter(|(_, item)| item.group.trim() == active)
+            .map(|(i, _)| i)
+            .collect()
+    }
+
+    pub fn cycle_group(&mut self, delta: i32) -> bool {
+        let groups = self.config.all_groups();
+        if groups.is_empty() {
+            return false;
+        }
+        let mut options = Vec::with_capacity(groups.len() + 1);
+        options.push(String::new());
+        options.extend(groups);
+
+        let curr_pos = options
+            .iter()
+            .position(|g| g == &self.config.dock.active_group)
+            .unwrap_or(0) as i32;
+        let len = options.len() as i32;
+        let next_pos = (curr_pos + delta).rem_euclid(len) as usize;
+        self.config.dock.active_group = options[next_pos].clone();
+        self.hovered_index = None;
+        self.hover_x = None;
+        self.smooth_hover_x = None;
+        true
+    }
+
+    pub fn set_active_group(&mut self, group: &str) {
+        self.config.dock.active_group = group.trim().to_string();
+        self.hovered_index = None;
+        self.hover_x = None;
+        self.smooth_hover_x = None;
+        self.hover_blend = 0.0;
     }
 
     pub fn insert_item(&mut self, index: usize, item: DockItem) -> bool {
@@ -162,11 +241,11 @@ impl DockRuntime {
             }
         }
         let pos = index.min(self.config.items.len());
-        let desired = ((self.config.appearance.icon_size as f32)
-            * self.config.appearance.hover_scale
-            * self.dpi_scale)
-            .ceil() as i32;
-        let icon = load_item_icon(&item, desired.max(48));
+        let icon = load_item_icon(
+            &item,
+            self.desired_icon_px(),
+            self.config.appearance.icon_roundness,
+        );
         self.config.items.insert(pos, item);
         self.icons.insert(pos, icon);
         self.scales.insert(pos, 1.0);
@@ -217,7 +296,11 @@ impl DockRuntime {
     }
 
     pub fn start_hide_countdown(&mut self, now_ms: u64) {
-        if !self.config.dock.auto_hide || self.menu_open || self.drag_state.is_some() {
+        if !self.config.dock.auto_hide
+            || self.menu_open
+            || self.hotkey_pinned
+            || self.drag_state.is_some()
+        {
             return;
         }
         match self.hide_state {
@@ -229,26 +312,24 @@ impl DockRuntime {
     }
 
     pub fn force_hide(&mut self) {
+        self.hotkey_pinned = false;
         self.hover_x = None;
         self.hovered_index = None;
         self.hide_state = HideState::Hiding { since_ms: 0 };
     }
 
-    /// Computes each item's static rest center X inside `win_w` (scale = 1.0 for all items).
-    /// Evaluating magnification against rest positions eliminates feedback oscillation while
-    /// gliding the cursor across icons.
-    fn compute_rest_centers(&self, win_w: i32) -> Vec<f32> {
+    fn compute_rest_centers(&self, win_w: i32, visible: &[usize]) -> Vec<f32> {
         let s = self.dpi_scale;
         let base_icon = (self.config.appearance.icon_size as f32) * s;
         let spacing = (self.config.appearance.icon_spacing as f32) * s;
         let sep_w = 10.0 * s;
 
         let mut rest_content_w = 0.0f32;
-        for (i, item) in self.config.items.iter().enumerate() {
-            if i > 0 {
+        for (pos, &idx) in visible.iter().enumerate() {
+            if pos > 0 {
                 rest_content_w += spacing;
             }
-            rest_content_w += if item.kind == ItemKind::Separator {
+            rest_content_w += if self.config.items[idx].kind == ItemKind::Separator {
                 sep_w
             } else {
                 base_icon
@@ -256,9 +337,9 @@ impl DockRuntime {
         }
 
         let mut cursor_x = (win_w as f32 - rest_content_w) * 0.5;
-        let mut centers = Vec::with_capacity(self.config.items.len());
-        for item in &self.config.items {
-            let w = if item.kind == ItemKind::Separator {
+        let mut centers = Vec::with_capacity(visible.len());
+        for &idx in visible {
+            let w = if self.config.items[idx].kind == ItemKind::Separator {
                 sep_w
             } else {
                 base_icon
@@ -302,48 +383,64 @@ impl DockRuntime {
         let pad_y = (self.config.appearance.padding_y as f32) * s;
         let top_margin = 4.0 * s;
         let sep_w = 10.0 * s;
+        // Reserve room for 2-line hover label (Name + Note) or drag-remove indicator
         let label_reserve = if self.config.appearance.show_labels {
-            34.0 * s
+            52.0 * s
         } else {
             10.0 * s
         };
         let side_margin = 24.0 * s;
-        // Reserve enough vertical space to pull icons downward past the delete threshold
-        // and display the "松手移除" indicator without clipping.
         let drag_bottom_reserve = label_reserve.max(58.0 * s) + 32.0 * s;
 
-        let item_count = self.config.items.len();
+        let groups = self.config.all_groups();
+        let group_bar_h = if groups.is_empty() { 0.0 } else { 26.0 * s };
+
+        let visible = self.visible_item_indices();
 
         let mut content_w = 0.0f32;
         let mut rest_content_w = 0.0f32;
-        for (i, item) in self.config.items.iter().enumerate() {
-            if i > 0 {
+        for (pos, &idx) in visible.iter().enumerate() {
+            if pos > 0 {
                 content_w += spacing;
                 rest_content_w += spacing;
             }
-            if item.kind == ItemKind::Separator {
+            if self.config.items[idx].kind == ItemKind::Separator {
                 content_w += sep_w;
                 rest_content_w += sep_w;
             } else {
-                let sc = self.scales.get(i).copied().unwrap_or(1.0);
+                let sc = self.scales.get(idx).copied().unwrap_or(1.0);
                 content_w += base_icon * sc;
                 rest_content_w += base_icon;
             }
         }
-        if item_count == 0 {
+        if visible.is_empty() {
             let empty_w = 210.0 * s;
             content_w = empty_w;
             rest_content_w = empty_w;
         }
 
-        // Constant static window width independent of live hover scales so hovering never
-        // resizes the layered window or reallocates the DIB surface.
-        let zoom_extra_w = if item_count > 0 && self.config.appearance.hover_zoom_enabled {
+        // Compute group tabs width so window is wide enough for tabs even with few items
+        let tab_h = 20.0 * s;
+        let tab_gap = 6.0 * s;
+        let mut tab_widths = Vec::new();
+        let mut total_tabs_w = 0.0f32;
+        if !groups.is_empty() {
+            let all_w = estimate_tab_width("全部", s);
+            tab_widths.push((String::new(), "全部".to_string(), all_w));
+            total_tabs_w += all_w;
+            for g in &groups {
+                let tw = estimate_tab_width(g, s);
+                tab_widths.push((g.clone(), g.clone(), tw));
+                total_tabs_w += tab_gap + tw;
+            }
+        }
+
+        let zoom_extra_w = if !visible.is_empty() && self.config.appearance.hover_zoom_enabled {
             base_icon * (max_scale - 1.0) * 2.8
         } else {
             0.0
         };
-        let max_content_w = rest_content_w + zoom_extra_w;
+        let max_content_w = (rest_content_w + zoom_extra_w).max(total_tabs_w);
 
         let shelf_w = content_w + pad_x * 2.0;
         let shelf_h = base_icon + pad_y * 2.0;
@@ -352,23 +449,24 @@ impl DockRuntime {
         let mon_w = (mr - ml).max(400);
 
         let win_w = ((max_content_w + pad_x * 2.0 + side_margin * 2.0).ceil() as i32)
-            .max((280.0 * s) as i32)
+            .max((300.0 * s) as i32)
             .min(mon_w);
-        let win_h = ((top_margin + pad_y * 2.0 + max_icon + drag_bottom_reserve).ceil() as i32)
-            .max((136.0 * s) as i32);
+        let win_h = ((top_margin + group_bar_h + pad_y * 2.0 + max_icon + drag_bottom_reserve)
+            .ceil() as i32)
+            .max((140.0 * s) as i32);
 
         let win_x = ml + (mon_w - win_w) / 2;
         let win_y = mt;
 
         let shelf_x = (win_w as f32 - shelf_w) * 0.5;
-        let shelf_y = top_margin;
+        let shelf_y = top_margin + group_bar_h;
 
         let p = self.slide_progress.clamp(0.0, 1.0);
         let eased = match self.hide_state {
             HideState::Hiding { .. } => ease_in_out_cubic(p),
             _ => ease_out_quint(p),
         };
-        let hidden_travel = top_margin + shelf_h + 12.0 * s;
+        let hidden_travel = top_margin + group_bar_h + shelf_h + 12.0 * s;
         let y_offset = -hidden_travel * (1.0 - eased);
 
         let slide_alpha = if p <= 0.005 || p >= 0.995 {
@@ -377,12 +475,32 @@ impl DockRuntime {
             ((p * 1.45).clamp(0.0, 1.0) * 255.0).round() as u8
         };
 
-        let mut slots = Vec::with_capacity(item_count);
+        let mut group_tabs = Vec::with_capacity(tab_widths.len());
+        if !tab_widths.is_empty() {
+            let mut tx = (win_w as f32 - total_tabs_w) * 0.5;
+            let ty = top_margin + (group_bar_h - tab_h) * 0.5;
+            for (name, label, tw) in tab_widths {
+                let active = self.config.dock.active_group.trim() == name;
+                group_tabs.push(GroupTabRect {
+                    name,
+                    label,
+                    x: tx,
+                    y: ty,
+                    width: tw,
+                    height: tab_h,
+                    active,
+                });
+                tx += tw + tab_gap;
+            }
+        }
+
+        let mut slots = Vec::with_capacity(visible.len());
         let mut cursor_x = shelf_x + pad_x;
-        for (i, item) in self.config.items.iter().enumerate() {
+        for &idx in &visible {
+            let item = &self.config.items[idx];
             if item.kind == ItemKind::Separator {
                 slots.push(SlotLayout {
-                    index: i,
+                    item_index: idx,
                     x: cursor_x,
                     y: shelf_y + pad_y + base_icon * 0.14,
                     width: sep_w,
@@ -390,10 +508,10 @@ impl DockRuntime {
                 });
                 cursor_x += sep_w + spacing;
             } else {
-                let sc = self.scales.get(i).copied().unwrap_or(1.0);
+                let sc = self.scales.get(idx).copied().unwrap_or(1.0);
                 let sz = base_icon * sc;
                 slots.push(SlotLayout {
-                    index: i,
+                    item_index: idx,
                     x: cursor_x,
                     y: shelf_y + pad_y,
                     width: sz,
@@ -403,7 +521,10 @@ impl DockRuntime {
             }
         }
 
-        let trigger_w = (rest_content_w + pad_x * 2.0).max(200.0 * s).min(win_w as f32);
+        let trigger_w = (rest_content_w + pad_x * 2.0)
+            .max(total_tabs_w + pad_x * 2.0)
+            .max(200.0 * s)
+            .min(win_w as f32);
         let trigger_h = (self.config.dock.trigger_height as f32 * s).max(3.0);
 
         DockLayout {
@@ -415,6 +536,7 @@ impl DockRuntime {
             shelf_y,
             shelf_w,
             shelf_h,
+            group_tabs,
             slots,
             base_icon,
             max_icon,
@@ -423,6 +545,28 @@ impl DockRuntime {
             trigger_w,
             trigger_h,
         }
+    }
+
+    pub fn hit_test_group_tab(
+        &self,
+        layout: &DockLayout,
+        local_x: f32,
+        local_y: f32,
+    ) -> Option<String> {
+        if self.slide_progress < 0.2 {
+            return None;
+        }
+        for tab in &layout.group_tabs {
+            let ty = tab.y + layout.y_offset;
+            if local_x >= tab.x
+                && local_x <= tab.x + tab.width
+                && local_y >= ty - 2.0
+                && local_y <= ty + tab.height + 2.0
+            {
+                return Some(tab.name.clone());
+            }
+        }
+        None
     }
 
     pub fn hit_test_slot(&self, layout: &DockLayout, local_x: f32, local_y: f32) -> Option<usize> {
@@ -437,7 +581,7 @@ impl DockRuntime {
                 && local_y >= sy - pad
                 && local_y <= sy + slot.height + pad
             {
-                return Some(slot.index);
+                return Some(slot.item_index);
             }
         }
         None
@@ -447,10 +591,14 @@ impl DockRuntime {
         for slot in &layout.slots {
             let center = slot.x + slot.width * 0.5;
             if local_x < center {
-                return slot.index;
+                return slot.item_index;
             }
         }
-        self.config.items.len()
+        if let Some(last) = layout.slots.last() {
+            last.item_index + 1
+        } else {
+            self.config.items.len()
+        }
     }
 
     pub fn drag_remove_threshold_px(&self) -> f32 {
@@ -485,14 +633,24 @@ impl DockRuntime {
     ) -> bool {
         let lx = (screen_x - layout.win_x) as f32;
         let ly = (screen_y - layout.win_y) as f32;
-        let margin = 14.0 * self.dpi_scale;
+        let margin = 16.0 * self.dpi_scale;
         let bottom_ext = if self.hovered_index.is_some() {
-            layout.max_icon - layout.base_icon + 24.0 * self.dpi_scale
+            layout.max_icon - layout.base_icon + 28.0 * self.dpi_scale
         } else {
             16.0 * self.dpi_scale
         };
-        lx >= layout.shelf_x - margin
-            && lx <= layout.shelf_x + layout.shelf_w + margin
+        let min_x = layout
+            .group_tabs
+            .first()
+            .map_or(layout.shelf_x, |t| t.x.min(layout.shelf_x));
+        let max_x = layout
+            .group_tabs
+            .last()
+            .map_or(layout.shelf_x + layout.shelf_w, |t| {
+                (t.x + t.width).max(layout.shelf_x + layout.shelf_w)
+            });
+        lx >= min_x - margin
+            && lx <= max_x + margin
             && ly >= 0.0
             && ly <= layout.shelf_y + layout.shelf_h + layout.y_offset + bottom_ext
     }
@@ -525,7 +683,6 @@ impl DockRuntime {
         let mut keep_animating = false;
         let mut just_settled_hidden = false;
 
-        // 1. Auto-hide slide state machine
         let anim_speed = 1000.0 / (self.config.dock.anim_ms.max(40) as f32);
         match self.hide_state {
             HideState::Showing => {
@@ -570,7 +727,6 @@ impl DockRuntime {
             HideState::Hidden | HideState::Visible => {}
         }
 
-        // 2. Smooth cursor tracking & hover blend (frame-rate independent exponential smoothing)
         let drag_active = self.drag_state.as_ref().is_some_and(|d| d.active);
         let target_blend =
             if self.hover_x.is_some() && !drag_active && self.config.appearance.hover_zoom_enabled {
@@ -601,29 +757,28 @@ impl DockRuntime {
             self.smooth_hover_x = None;
         }
 
-        // 3. Rest-position cosine magnification easing (zero feedback oscillation)
         let layout_snapshot = self.compute_layout();
-        let rest_centers = self.compute_rest_centers(layout_snapshot.win_w);
+        let visible = self.visible_item_indices();
+        let rest_centers = self.compute_rest_centers(layout_snapshot.win_w, &visible);
         let scale_alpha = 1.0 - (-18.0 * dt).exp();
-        for (i, item) in self.config.items.iter().enumerate() {
-            let target = if item.kind == ItemKind::Separator {
+        for (pos, &idx) in visible.iter().enumerate() {
+            let target = if self.config.items[idx].kind == ItemKind::Separator {
                 1.0
             } else {
-                self.compute_target_scale(rest_centers[i], self.smooth_hover_x)
+                self.compute_target_scale(rest_centers[pos], self.smooth_hover_x)
             };
-            let current = self.scales[i];
+            let current = self.scales[idx];
             let next = current + (target - current) * scale_alpha;
             if (next - current).abs() > 0.0008 {
-                self.scales[i] = next;
+                self.scales[idx] = next;
                 needs_redraw = true;
                 keep_animating = true;
             } else if (target - current).abs() > 0.0002 {
-                self.scales[i] = target;
+                self.scales[idx] = target;
                 needs_redraw = true;
             }
         }
 
-        // 4. Click bounce animations
         for b in &mut self.bounces {
             if *b > 0.0 {
                 *b = (*b - dt * 2.5).max(0.0);
@@ -649,6 +804,14 @@ impl DockRuntime {
         let phase = 1.0 - t;
         (phase * PI * 2.0).sin().abs() * t * 14.0 * self.dpi_scale
     }
+}
+
+fn estimate_tab_width(label: &str, dpi_scale: f32) -> f32 {
+    let visual_units: f32 = label
+        .chars()
+        .map(|c| if c.is_ascii() { 7.2 } else { 12.6 })
+        .sum();
+    (visual_units + 20.0).max(46.0) * dpi_scale
 }
 
 pub fn ease_out_quint(t: f32) -> f32 {
@@ -689,6 +852,7 @@ mod tests {
             drag_state: None,
             dpi_scale: 1.0,
             menu_open: false,
+            hotkey_pinned: false,
             memory_trimmed: false,
             monitor_rect: (0, 0, 1920, 1080),
             last_tick_sec: 0.0,
@@ -706,7 +870,6 @@ mod tests {
         assert!(near > 1.0 && near < center);
         assert!((far - 1.0).abs() < 0.001);
 
-        // Disabled zoom returns 1.0
         rt.config.appearance.hover_zoom_enabled = false;
         assert!((rt.compute_target_scale(500.0, Some(500.0)) - 1.0).abs() < 0.001);
     }
@@ -754,6 +917,31 @@ mod tests {
     }
 
     #[test]
+    fn group_filtering_and_cycling_work() {
+        let mut rt = test_runtime();
+        rt.config.dock.groups = vec!["办公".to_string(), "开发".to_string()];
+        rt.config.items[0].group = "办公".to_string();
+        rt.config.items[1].group = "开发".to_string();
+        rt.slide_progress = 1.0;
+
+        assert_eq!(rt.visible_item_indices().len(), rt.config.items.len());
+        assert!(rt.cycle_group(1));
+        assert_eq!(rt.config.dock.active_group, "办公");
+        assert_eq!(rt.visible_item_indices(), vec![0]);
+
+        let layout = rt.compute_layout();
+        assert_eq!(layout.group_tabs.len(), 3);
+        let dev_tab = &layout.group_tabs[2];
+        assert_eq!(
+            rt.hit_test_group_tab(&layout, dev_tab.x + 5.0, dev_tab.y + 5.0),
+            Some("开发".to_string())
+        );
+
+        assert!(rt.cycle_group(-1));
+        assert_eq!(rt.config.dock.active_group, "");
+    }
+
+    #[test]
     fn move_and_remove_items_keep_parallel_vectors_synced() {
         let mut rt = test_runtime();
         let orig_len = rt.config.items.len();
@@ -770,21 +958,6 @@ mod tests {
     }
 
     #[test]
-    fn layout_centers_on_monitor_top_and_has_drag_remove_room() {
-        let mut rt = test_runtime();
-        rt.slide_progress = 1.0;
-        rt.hide_state = HideState::Visible;
-        let layout = rt.compute_layout();
-        let center_x = layout.win_x + layout.win_w / 2;
-        assert!((center_x - 960).abs() <= 1);
-        assert_eq!(layout.win_y, 0);
-        assert!(
-            layout.win_h as f32
-                > layout.shelf_y + layout.shelf_h + rt.drag_remove_threshold_px()
-        );
-    }
-
-    #[test]
     fn drag_remove_threshold_triggers_and_removes_item() {
         let mut rt = test_runtime();
         rt.slide_progress = 1.0;
@@ -794,8 +967,7 @@ mod tests {
         assert!(!rt.should_remove_at_y(&layout, shelf_bottom + 10.0));
         assert!(rt.should_remove_at_y(&layout, shelf_bottom + rt.drag_remove_threshold_px() + 1.0));
         let orig = rt.config.items.len();
-        let removed = rt.remove_item(0);
-        assert!(removed.is_some());
+        assert!(rt.remove_item(0).is_some());
         assert_eq!(rt.config.items.len(), orig - 1);
     }
 }

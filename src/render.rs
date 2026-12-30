@@ -42,8 +42,6 @@ pub fn render_dock(surface: &mut LayeredSurface, rt: &DockRuntime, layout: &Dock
         let text_rgb = theme.text;
 
         if is_hidden {
-            // Paint a tiny alpha=1 hit strip across the top trigger zone so WM_DROPFILES
-            // and hover work even while the dock is completely tucked away.
             let trigger_left = (layout.win_w as f32 - layout.trigger_w) * 0.5;
             paint_alpha_hit_strip(
                 surface,
@@ -74,15 +72,57 @@ pub fn render_dock(surface: &mut LayeredSurface, rt: &DockRuntime, layout: &Dock
             return;
         }
 
-        // Shelf coordinates (with vertical slide offset)
+        // Draw group tab pills when custom groups exist
+        if !layout.group_tabs.is_empty() {
+            for tab in &layout.group_tabs {
+                let ty = tab.y + layout.y_offset;
+                paint_alpha_hit_strip(
+                    surface,
+                    tab.x.floor().max(0.0) as i32,
+                    ty.floor().max(0.0) as i32,
+                    tab.width.ceil() as i32,
+                    tab.height.ceil() as i32,
+                );
+                let path = create_rounded_rect_path(
+                    tab.x,
+                    ty,
+                    tab.width,
+                    tab.height,
+                    tab.height * 0.5,
+                );
+                if !path.is_null() {
+                    let fill = if tab.active {
+                        argb(215, 37, 99, 235)
+                    } else {
+                        argb(115, 18, 22, 32)
+                    };
+                    let mut brush: *mut GpSolidFill = ptr::null_mut();
+                    GdipCreateSolidFill(fill, &mut brush);
+                    if !brush.is_null() {
+                        GdipFillPath(g, brush as *mut GpBrush, path);
+                        GdipDeleteBrush(brush as *mut GpBrush);
+                    }
+                    GdipDeletePath(path);
+                }
+                draw_tab_label(
+                    g,
+                    &tab.label,
+                    tab.x,
+                    ty,
+                    tab.width,
+                    tab.height,
+                    11.0 * s,
+                    tab.active,
+                );
+            }
+        }
+
         let sx = layout.shelf_x;
         let sy = layout.shelf_y + layout.y_offset;
         let sw = layout.shelf_w;
         let sh = layout.shelf_h;
         let radius = (rt.config.appearance.corner_radius as f32) * s;
 
-        // Always keep an invisible alpha=1 hit/drop surface across the dock strip so hovering
-        // between icons and dragging files into gaps work cleanly even with no background.
         paint_alpha_hit_strip(
             surface,
             sx.floor().max(0.0) as i32,
@@ -95,7 +135,6 @@ pub fn render_dock(surface: &mut LayeredSurface, rt: &DockRuntime, layout: &Dock
         let show_border = show_bg && rt.config.appearance.show_border;
 
         if show_bg {
-            // Soft multi-pass drop shadow behind shelf
             for pass in 0..3 {
                 let expand = (pass as f32 + 1.0) * 3.5 * s;
                 let alpha = match pass {
@@ -150,14 +189,17 @@ pub fn render_dock(surface: &mut LayeredSurface, rt: &DockRuntime, layout: &Dock
             }
         }
 
-        // Empty hint when no items exist
-        if rt.config.items.is_empty() {
-            let hint = "拖入快捷方式或文件到此处";
+        if layout.slots.is_empty() {
+            let hint = if rt.config.dock.active_group.is_empty() {
+                "拖入快捷方式或文件到此处"
+            } else {
+                "当前分组为空，可拖入文件创建"
+            };
             draw_shadowed_text(
                 g,
                 hint,
                 sx + sw * 0.5,
-                sy + sh * 0.5 - 8.0 * s,
+                sy + sh * 0.5 - 10.0 * s,
                 sw,
                 12.5 * s,
                 false,
@@ -165,10 +207,9 @@ pub fn render_dock(surface: &mut LayeredSurface, rt: &DockRuntime, layout: &Dock
             );
         }
 
-        // Render items (separators + icons)
         let active_drag = rt.drag_state.as_ref().filter(|d| d.active);
         for slot in &layout.slots {
-            let item = &rt.config.items[slot.index];
+            let item = &rt.config.items[slot.item_index];
             let iy = slot.y + layout.y_offset;
 
             if item.kind == ItemKind::Separator {
@@ -186,11 +227,22 @@ pub fn render_dock(surface: &mut LayeredSurface, rt: &DockRuntime, layout: &Dock
                         GdipDeletePen(pen);
                     }
                 } else {
-                    // Subtle shadowed divider visible on both light and dark wallpapers
                     let mut shadow_pen: *mut GpPen = ptr::null_mut();
-                    GdipCreatePen1(argb(95, 0, 0, 0), (2.0 * s).max(1.0), UNIT_PIXEL, &mut shadow_pen);
+                    GdipCreatePen1(
+                        argb(95, 0, 0, 0),
+                        (2.0 * s).max(1.0),
+                        UNIT_PIXEL,
+                        &mut shadow_pen,
+                    );
                     if !shadow_pen.is_null() {
-                        GdipDrawLine(g, shadow_pen, cx + 1.0, iy + 1.0, cx + 1.0, iy + slot.height + 1.0);
+                        GdipDrawLine(
+                            g,
+                            shadow_pen,
+                            cx + 1.0,
+                            iy + 1.0,
+                            cx + 1.0,
+                            iy + slot.height + 1.0,
+                        );
                         GdipDeletePen(shadow_pen);
                     }
                     let mut light_pen: *mut GpPen = ptr::null_mut();
@@ -208,8 +260,8 @@ pub fn render_dock(surface: &mut LayeredSurface, rt: &DockRuntime, layout: &Dock
                 continue;
             }
 
-            let is_dragged = active_drag.is_some_and(|d| d.item_index == slot.index);
-            let bounce_y = rt.bounce_offset_px(slot.index);
+            let is_dragged = active_drag.is_some_and(|d| d.item_index == slot.item_index);
+            let bounce_y = rt.bounce_offset_px(slot.item_index);
 
             let (draw_x, draw_y) = if is_dragged {
                 let drag = active_drag.unwrap();
@@ -223,8 +275,7 @@ pub fn render_dock(surface: &mut LayeredSurface, rt: &DockRuntime, layout: &Dock
                 (slot.x, iy + bounce_y)
             };
 
-            // Zero-copy read-only view of cached premultiplied BGRA pixels
-            if let Some(Some(icon)) = rt.icons.get(slot.index) {
+            if let Some(Some(icon)) = rt.icons.get(slot.item_index) {
                 let mut bmp: *mut GpBitmap = ptr::null_mut();
                 if GdipCreateBitmapFromScan0(
                     icon.width,
@@ -256,25 +307,40 @@ pub fn render_dock(surface: &mut LayeredSurface, rt: &DockRuntime, layout: &Dock
             }
         }
 
-        // Clean borderless floating label below the hovered icon
+        // 2-line borderless floating hover label: Software Name + optional Note
         if rt.config.appearance.show_labels && active_drag.is_none() {
             if let Some(idx) = rt.hovered_index {
-                if let (Some(item), Some(slot)) =
-                    (rt.config.items.get(idx), layout.slots.get(idx))
-                {
-                    if item.kind == ItemKind::App && !item.name.is_empty() {
-                        let center_x = slot.x + slot.width * 0.5;
-                        let top_y = slot.y + layout.y_offset + slot.height + 6.0 * s;
-                        draw_shadowed_text(
-                            g,
-                            &item.name,
-                            center_x,
-                            top_y,
-                            layout.win_w as f32 - 16.0 * s,
-                            13.0 * s,
-                            true,
-                            if show_bg { text_rgb } else { (255, 255, 255) },
-                        );
+                if let Some(slot) = layout.slots.iter().find(|sl| sl.item_index == idx) {
+                    if let Some(item) = rt.config.items.get(idx) {
+                        if item.kind == ItemKind::App && !item.name.is_empty() {
+                            let center_x = slot.x + slot.width * 0.5;
+                            let top_y = slot.y + layout.y_offset + slot.height + 6.0 * s;
+                            let main_rgb = if show_bg { text_rgb } else { (255, 255, 255) };
+                            draw_shadowed_text(
+                                g,
+                                &item.name,
+                                center_x,
+                                top_y,
+                                layout.win_w as f32 - 16.0 * s,
+                                13.0 * s,
+                                true,
+                                main_rgb,
+                            );
+                            let note = item.note.trim();
+                            if !note.is_empty() {
+                                let note_rgb = if show_bg { text_rgb } else { (216, 230, 255) };
+                                draw_shadowed_text(
+                                    g,
+                                    note,
+                                    center_x,
+                                    top_y + 18.0 * s,
+                                    layout.win_w as f32 - 16.0 * s,
+                                    11.5 * s,
+                                    false,
+                                    note_rgb,
+                                );
+                            }
+                        }
                     }
                 }
             }
@@ -311,8 +377,67 @@ unsafe fn draw_remove_badge(g: *mut GpGraphics, right_x: f32, top_y: f32, dpi_sc
     }
 }
 
-/// Directly writes alpha = 1 into a rectangular strip so layered window hit-testing
-/// and WM_DROPFILES receive cursor events cleanly without any visible artifact.
+#[allow(clippy::too_many_arguments)]
+unsafe fn draw_tab_label(
+    g: *mut GpGraphics,
+    text: &str,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    size_px: f32,
+    active: bool,
+) {
+    let (family, font) = create_ui_font(size_px, active);
+    if font.is_null() {
+        if !family.is_null() {
+            GdipDeleteFontFamily(family);
+        }
+        return;
+    }
+    let mut fmt: *mut GpStringFormat = ptr::null_mut();
+    GdipCreateStringFormat(0, 0, &mut fmt);
+    if !fmt.is_null() {
+        GdipSetStringFormatAlign(fmt, STRING_ALIGNMENT_CENTER);
+        GdipSetStringFormatLineAlign(fmt, STRING_ALIGNMENT_CENTER);
+    }
+    let wide = to_wide(text);
+    let rect = RectF {
+        x,
+        y,
+        width: w,
+        height: h,
+    };
+    let mut brush: *mut GpSolidFill = ptr::null_mut();
+    GdipCreateSolidFill(
+        if active {
+            argb(255, 255, 255, 255)
+        } else {
+            argb(235, 240, 245, 255)
+        },
+        &mut brush,
+    );
+    if !brush.is_null() {
+        GdipDrawString(
+            g,
+            wide.as_ptr(),
+            -1,
+            font,
+            &rect,
+            fmt,
+            brush as *const GpBrush,
+        );
+        GdipDeleteBrush(brush as *mut GpBrush);
+    }
+    if !fmt.is_null() {
+        GdipDeleteStringFormat(fmt);
+    }
+    GdipDeleteFont(font);
+    if !family.is_null() {
+        GdipDeleteFontFamily(family);
+    }
+}
+
 fn paint_alpha_hit_strip(surface: &mut LayeredSurface, x: i32, y: i32, w: i32, h: i32) {
     let bits = surface.bits_mut();
     if bits.is_null() {
@@ -358,7 +483,6 @@ unsafe fn create_ui_font(size_px: f32, bold: bool) -> (*mut GpFontFamily, *mut G
     (family, font)
 }
 
-/// Draws crisp floating text with a soft multi-offset drop shadow (zero background box/border).
 #[allow(clippy::too_many_arguments)]
 unsafe fn draw_shadowed_text(
     g: *mut GpGraphics,
@@ -385,12 +509,11 @@ unsafe fn draw_shadowed_text(
     }
 
     let w = max_width.max(120.0);
-    let h = size_px * 1.9;
+    let h = size_px * 1.65;
     let wide = to_wide(text);
 
-    // Soft dark shadow halo for crisp readability on light and dark wallpapers
     let mut shadow_brush: *mut GpSolidFill = ptr::null_mut();
-    GdipCreateSolidFill(argb(175, 0, 0, 0), &mut shadow_brush);
+    GdipCreateSolidFill(argb(180, 0, 0, 0), &mut shadow_brush);
     if !shadow_brush.is_null() {
         for (ox, oy) in [(0.0f32, 1.5f32), (1.0, 1.0), (-1.0, 1.0), (0.0, 0.5)] {
             let sr = RectF {

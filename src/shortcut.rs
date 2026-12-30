@@ -189,6 +189,8 @@ pub fn item_from_dropped_path(path: &Path) -> DockItem {
         if let Some(resolved) = resolve_lnk(path) {
             return DockItem {
                 name,
+                note: String::new(),
+                group: String::new(),
                 target: resolved.target,
                 args: resolved.args,
                 working_dir: resolved.working_dir,
@@ -208,6 +210,8 @@ pub fn item_from_dropped_path(path: &Path) -> DockItem {
 
     DockItem {
         name,
+        note: String::new(),
+        group: String::new(),
         target: path.to_string_lossy().to_string(),
         args: String::new(),
         working_dir,

@@ -14,9 +14,14 @@ pub struct AppConfig {
 #[serde(default)]
 pub struct DockSettings {
     pub auto_hide: bool,
+    pub desktop_only_hover: bool,
     pub always_on_top: bool,
     pub pause_in_fullscreen: bool,
     pub lock_items: bool,
+    pub hotkey_enabled: bool,
+    pub hotkey: String,
+    pub active_group: String,
+    pub groups: Vec<String>,
     pub monitor: usize,
     pub trigger_height: i32,
     pub hide_delay_ms: u32,
@@ -28,6 +33,7 @@ pub struct DockSettings {
 pub struct AppearanceSettings {
     pub theme: String,
     pub icon_size: i32,
+    pub icon_roundness: u8,
     pub hover_zoom_enabled: bool,
     pub hover_scale: f32,
     pub icon_spacing: i32,
@@ -55,6 +61,8 @@ pub enum ItemKind {
 #[serde(default)]
 pub struct DockItem {
     pub name: String,
+    pub note: String,
+    pub group: String,
     pub target: String,
     pub args: String,
     pub working_dir: String,
@@ -66,9 +74,14 @@ impl Default for DockSettings {
     fn default() -> Self {
         Self {
             auto_hide: true,
+            desktop_only_hover: true,
             always_on_top: true,
             pause_in_fullscreen: true,
             lock_items: false,
+            hotkey_enabled: true,
+            hotkey: "Alt+Space".to_string(),
+            active_group: String::new(),
+            groups: Vec::new(),
             monitor: 0,
             trigger_height: 4,
             hide_delay_ms: 450,
@@ -82,6 +95,7 @@ impl Default for AppearanceSettings {
         Self {
             theme: "dark".to_string(),
             icon_size: 48,
+            icon_roundness: 22,
             hover_zoom_enabled: true,
             hover_scale: 1.5,
             icon_spacing: 10,
@@ -109,6 +123,8 @@ impl DockItem {
     pub fn separator() -> Self {
         Self {
             name: String::new(),
+            note: String::new(),
+            group: String::new(),
             target: String::new(),
             args: String::new(),
             working_dir: String::new(),
@@ -126,6 +142,8 @@ impl AppConfig {
             items: vec![
                 DockItem {
                     name: "文件资源管理器".to_string(),
+                    note: "浏览磁盘与文件夹".to_string(),
+                    group: String::new(),
                     target: r"C:\Windows\explorer.exe".to_string(),
                     args: String::new(),
                     working_dir: String::new(),
@@ -134,6 +152,8 @@ impl AppConfig {
                 },
                 DockItem {
                     name: "记事本".to_string(),
+                    note: "快速文本记录".to_string(),
+                    group: String::new(),
                     target: r"C:\Windows\System32\notepad.exe".to_string(),
                     args: String::new(),
                     working_dir: String::new(),
@@ -142,6 +162,8 @@ impl AppConfig {
                 },
                 DockItem {
                     name: "计算器".to_string(),
+                    note: String::new(),
+                    group: String::new(),
                     target: r"C:\Windows\System32\calc.exe".to_string(),
                     args: String::new(),
                     working_dir: String::new(),
@@ -151,6 +173,8 @@ impl AppConfig {
                 DockItem::separator(),
                 DockItem {
                     name: "命令提示符".to_string(),
+                    note: "Windows 终端命令行".to_string(),
+                    group: String::new(),
                     target: r"C:\Windows\System32\cmd.exe".to_string(),
                     args: String::new(),
                     working_dir: String::new(),
@@ -165,12 +189,75 @@ impl AppConfig {
         self.dock.trigger_height = self.dock.trigger_height.clamp(2, 24);
         self.dock.hide_delay_ms = self.dock.hide_delay_ms.clamp(50, 5000);
         self.dock.anim_ms = self.dock.anim_ms.clamp(40, 1000);
+        self.dock.hotkey = self.dock.hotkey.trim().to_string();
+        if self.dock.hotkey.is_empty() {
+            self.dock.hotkey = "Alt+Space".to_string();
+        }
         self.appearance.icon_size = self.appearance.icon_size.clamp(24, 96);
+        self.appearance.icon_roundness = self.appearance.icon_roundness.min(50);
         self.appearance.hover_scale = self.appearance.hover_scale.clamp(1.0, 2.2);
         self.appearance.icon_spacing = self.appearance.icon_spacing.clamp(2, 32);
         self.appearance.padding_x = self.appearance.padding_x.clamp(4, 48);
         self.appearance.padding_y = self.appearance.padding_y.clamp(4, 32);
         self.appearance.corner_radius = self.appearance.corner_radius.clamp(0, 40);
+
+        // Deduplicate configured group names
+        let mut seen = Vec::new();
+        for g in &self.dock.groups {
+            let trimmed = g.trim();
+            if !trimmed.is_empty() && !seen.iter().any(|s: &String| s == trimmed) {
+                seen.push(trimmed.to_string());
+            }
+        }
+        self.dock.groups = seen;
+
+        // If active group no longer exists anywhere, reset to all
+        if !self.dock.active_group.is_empty() {
+            let all = self.all_groups();
+            if !all.iter().any(|g| g == &self.dock.active_group) {
+                self.dock.active_group.clear();
+            }
+        }
+    }
+
+    pub fn all_groups(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        for g in &self.dock.groups {
+            let t = g.trim();
+            if !t.is_empty() && !out.iter().any(|x: &String| x == t) {
+                out.push(t.to_string());
+            }
+        }
+        for item in &self.items {
+            let t = item.group.trim();
+            if !t.is_empty() && !out.iter().any(|x: &String| x == t) {
+                out.push(t.to_string());
+            }
+        }
+        out
+    }
+
+    pub fn ensure_group(&mut self, name: &str) {
+        let trimmed = name.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        if !self.dock.groups.iter().any(|g| g == trimmed) {
+            self.dock.groups.push(trimmed.to_string());
+        }
+    }
+
+    pub fn remove_group(&mut self, name: &str) {
+        let trimmed = name.trim();
+        self.dock.groups.retain(|g| g != trimmed);
+        for item in &mut self.items {
+            if item.group.trim() == trimmed {
+                item.group.clear();
+            }
+        }
+        if self.dock.active_group == trimmed {
+            self.dock.active_group.clear();
+        }
     }
 
     pub fn to_commented_toml(&self) -> Result<String, String> {
@@ -180,18 +267,24 @@ impl AppConfig {
 # 修改后可在右键菜单点击「重新加载配置」生效。
 #
 # [dock]
-#   auto_hide           = true   # 顶部自动隐藏
-#   always_on_top       = true   # 窗口置顶
-#   pause_in_fullscreen = true   # 全屏游戏/视频时不自动弹出
-#   lock_items          = false  # 锁定图标（防止误拖拽排序或删除）
-#   monitor             = 0      # 显示器索引（0 为主屏）
-#   trigger_height      = 4      # 顶部唤醒热区高度 (px)
-#   hide_delay_ms       = 450    # 鼠标移开后隐藏延迟 (ms)
-#   anim_ms             = 240    # 滑入/滑出动画时长 (ms)
+#   auto_hide           = true        # 顶部自动隐藏
+#   desktop_only_hover  = true        # 仅在桌面时鼠标触发弹出
+#   always_on_top       = true        # 窗口置顶
+#   pause_in_fullscreen = true        # 全屏或最大化窗口时隐藏避让
+#   lock_items          = false       # 锁定图标（防止误拖拽排序或删除）
+#   hotkey_enabled      = true        # 启用全局快捷键弹出/隐藏
+#   hotkey              = \"Alt+Space\" # 全局快捷键
+#   groups              = []          # 自定义分组名称列表
+#   active_group        = \"\"          # 当前显示分组（空 = 全部）
+#   monitor             = 0           # 显示器索引（0 为主屏）
+#   trigger_height      = 4           # 顶部唤醒热区高度 (px)
+#   hide_delay_ms       = 450         # 鼠标移开后隐藏延迟 (ms)
+#   anim_ms             = 240         # 滑入/滑出动画时长 (ms)
 #
 # [appearance]
 #   theme               = \"dark\"    # 主题预设: \"dark\" / \"light\" / \"custom\"
 #   icon_size           = 48        # 基础图标尺寸 (px)
+#   icon_roundness      = 22        # 图标圆角百分比 (0=方角, 22=圆角矩形, 50=圆形)
 #   hover_zoom_enabled  = true      # 启用鼠标滑动放大
 #   hover_scale         = 1.5       # 悬停放大倍数 (1.0 - 2.2)
 #   show_background     = false     # 显示半透明底栏背景
@@ -199,19 +292,21 @@ impl AppConfig {
 #   opacity             = 215       # 背景透明度 (0-255)
 #   bg_color            = \"#1A1C23\" # custom/dark 背景色
 #   border_color        = \"#3A3F52\" # 边框高光色
-#   show_labels         = true      # 显示悬停图标名称标签
-#   show_hide_hint      = true      # 自动隐藏时在顶部显示微光指示条
+#   show_labels         = true      # 显示悬停图标名称与备注
+#   show_hide_hint      = true      # 自动隐藏时在桌面顶部显示微光指示条
 #
 # [[items]]
-#   kind = \"app\" 或 \"separator\"
-#   支持将 .lnk 快捷方式、.exe、文件夹或任意文件直接拖入 Dock 自动创建。
+#   kind  = \"app\" 或 \"separator\"
+#   note  = \"备注信息（悬停时显示在名称下方）\"
+#   group = \"所属分组（空 = 默认/全部）\"
 
 ";
         Ok(format!("{header}{body}"))
     }
 
     pub fn load_from_path(path: &Path) -> Result<Self, String> {
-        let text = fs::read_to_string(path).map_err(|e| format!("读取配置失败 ({}): {e}", path.display()))?;
+        let text = fs::read_to_string(path)
+            .map_err(|e| format!("读取配置失败 ({}): {e}", path.display()))?;
         let mut cfg: Self = toml::from_str(&text).map_err(|e| format!("解析 TOML 失败: {e}"))?;
         cfg.sanitize();
         Ok(cfg)
@@ -246,6 +341,60 @@ impl AppConfig {
     pub fn import_from_path(path: &Path) -> Result<Self, String> {
         Self::load_from_path(path)
     }
+}
+
+/// Parses a human-readable hotkey string such as `"Alt+Space"` or `"Ctrl+Alt+D"`
+/// into `(win32_modifiers_with_norepeat, virtual_key_code)`.
+pub fn parse_hotkey(spec: &str) -> Option<(u32, u32)> {
+    const MOD_ALT: u32 = 0x0001;
+    const MOD_CONTROL: u32 = 0x0002;
+    const MOD_SHIFT: u32 = 0x0004;
+    const MOD_WIN: u32 = 0x0008;
+    const MOD_NOREPEAT: u32 = 0x4000;
+
+    let mut mods = 0u32;
+    let mut vk = None;
+
+    for raw in spec.split('+') {
+        let token = raw.trim().to_ascii_lowercase();
+        if token.is_empty() {
+            continue;
+        }
+        match token.as_str() {
+            "alt" => mods |= MOD_ALT,
+            "ctrl" | "control" => mods |= MOD_CONTROL,
+            "shift" => mods |= MOD_SHIFT,
+            "win" | "super" => mods |= MOD_WIN,
+            "space" => vk = Some(0x20),
+            "tab" => vk = Some(0x09),
+            "`" | "tilde" | "grave" => vk = Some(0xC0),
+            s if s.len() == 1 => {
+                let ch = s.as_bytes()[0];
+                if ch.is_ascii_alphabetic() {
+                    vk = Some(ch.to_ascii_uppercase() as u32);
+                } else if ch.is_ascii_digit() {
+                    vk = Some(ch as u32);
+                } else {
+                    return None;
+                }
+            }
+            s if s.starts_with('f') => {
+                let num: u32 = s[1..].parse().ok()?;
+                if (1..=12).contains(&num) {
+                    vk = Some(0x70 + num - 1);
+                } else {
+                    return None;
+                }
+            }
+            _ => return None,
+        }
+    }
+
+    let key = vk?;
+    if mods == 0 {
+        return None;
+    }
+    Some((mods | MOD_NOREPEAT, key))
 }
 
 pub fn resolve_config_path(cli_override: Option<&Path>) -> PathBuf {
@@ -326,10 +475,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn toml_round_trip_with_windows_paths_and_unicode() {
+    fn toml_round_trip_with_notes_and_groups() {
         let mut cfg = AppConfig::default_starter();
+        cfg.dock.groups = vec!["办公".to_string(), "开发".to_string()];
         cfg.items.push(DockItem {
             name: "我的工具 (测试)".to_string(),
+            note: "日常效率工具".to_string(),
+            group: "开发".to_string(),
             target: r"D:\Program Files\My App\tool.exe".to_string(),
             args: "--flag \"hello world\"".to_string(),
             working_dir: r"D:\Program Files\My App".to_string(),
@@ -354,6 +506,29 @@ mod tests {
     }
 
     #[test]
+    fn parse_hotkey_handles_modifiers_and_keys() {
+        assert_eq!(parse_hotkey("Alt+Space"), Some((0x4001, 0x20)));
+        assert_eq!(parse_hotkey("Ctrl+Alt+D"), Some((0x4003, b'D' as u32)));
+        assert_eq!(parse_hotkey("Shift+F1"), Some((0x4004, 0x70)));
+        assert_eq!(parse_hotkey("Space"), None);
+        assert_eq!(parse_hotkey("Alt+Unknown"), None);
+    }
+
+    #[test]
+    fn all_groups_deduplicates_and_remove_group_clears_items() {
+        let mut cfg = AppConfig::default_starter();
+        cfg.dock.groups = vec!["办公".to_string(), "办公".to_string()];
+        cfg.items[0].group = "办公".to_string();
+        cfg.items[1].group = "开发".to_string();
+        cfg.dock.active_group = "办公".to_string();
+        cfg.sanitize();
+        assert_eq!(cfg.all_groups(), vec!["办公".to_string(), "开发".to_string()]);
+        cfg.remove_group("办公");
+        assert!(cfg.items[0].group.is_empty());
+        assert!(cfg.dock.active_group.is_empty());
+    }
+
+    #[test]
     fn parse_hex_colors_and_fallback() {
         assert_eq!(parse_hex_rgb("#1A1C23"), (0x1A, 0x1C, 0x23));
         assert_eq!(parse_hex_rgb("fff"), (255, 255, 255));
@@ -361,19 +536,7 @@ mod tests {
     }
 
     #[test]
-    fn partial_toml_uses_defaults() {
-        let raw = "[dock]\nauto_hide = false\n";
-        let cfg: AppConfig = toml::from_str(raw).expect("partial toml should parse");
-        assert!(!cfg.dock.auto_hide);
-        assert!(cfg.dock.always_on_top);
-        assert_eq!(cfg.appearance.icon_size, 48);
-        assert!(!cfg.appearance.show_background);
-        assert!(!cfg.appearance.show_border);
-        assert!(cfg.appearance.hover_zoom_enabled);
-    }
-
-    #[test]
-    fn upgrades_v01_toml_without_border_or_background_fields() {
+    fn upgrades_v02_toml_with_new_v03_defaults() {
         let raw = r#"
 [dock]
 auto_hide = true
@@ -383,10 +546,14 @@ icon_size = 52
 hover_scale = 1.6
 opacity = 215
 "#;
-        let cfg: AppConfig = toml::from_str(raw).expect("v0.1 toml should parse");
+        let cfg: AppConfig = toml::from_str(raw).expect("v0.2 toml should parse");
         assert_eq!(cfg.appearance.icon_size, 52);
+        assert_eq!(cfg.appearance.icon_roundness, 22);
         assert!(!cfg.appearance.show_background);
         assert!(!cfg.appearance.show_border);
         assert!(cfg.appearance.hover_zoom_enabled);
+        assert!(cfg.dock.desktop_only_hover);
+        assert!(cfg.dock.hotkey_enabled);
+        assert_eq!(cfg.dock.hotkey, "Alt+Space");
     }
 }

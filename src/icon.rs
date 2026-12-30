@@ -47,24 +47,76 @@ pub struct CachedIcon {
     pub bgra_premul: Vec<u8>,
 }
 
-pub fn load_item_icon(item: &DockItem, desired_size: i32) -> Option<CachedIcon> {
+pub fn load_item_icon(item: &DockItem, desired_size: i32, roundness_pct: u8) -> Option<CachedIcon> {
     if item.kind == ItemKind::Separator {
         return None;
     }
 
     let size = desired_size.clamp(32, 256);
 
-    if !item.icon.trim().is_empty() {
-        if let Some(icon) = load_custom_icon(item.icon.trim(), size) {
-            return Some(icon);
+    let mut icon = if !item.icon.trim().is_empty() {
+        load_custom_icon(item.icon.trim(), size)
+    } else {
+        None
+    };
+    if icon.is_none() {
+        icon = load_shell_icon(item.target.trim(), size);
+    }
+    let mut cached = icon.unwrap_or_else(|| create_placeholder_icon(size));
+    apply_rounded_corners(&mut cached, roundness_pct);
+    Some(cached)
+}
+
+/// Applies a smooth anti-aliased rounded-rectangle SDF alpha mask to a premultiplied
+/// BGRA icon so square app icons gain clean rounded corners without jagged edges.
+pub fn apply_rounded_corners(icon: &mut CachedIcon, roundness_pct: u8) {
+    if roundness_pct == 0 || icon.width <= 0 || icon.height <= 0 {
+        return;
+    }
+    let w = icon.width as f32;
+    let h = icon.height as f32;
+    let r = (w.min(h) * (roundness_pct.min(50) as f32 / 100.0)).max(0.0);
+    if r <= 0.5 {
+        return;
+    }
+    let half_w = w * 0.5;
+    let half_h = h * 0.5;
+    let bx = half_w - r;
+    let by = half_h - r;
+
+    for y in 0..icon.height {
+        let py = (y as f32 + 0.5 - half_h).abs() - by;
+        for x in 0..icon.width {
+            let px = (x as f32 + 0.5 - half_w).abs() - bx;
+            let sdf = px.max(0.0).hypot(py.max(0.0)) + px.max(py).min(0.0) - r;
+            let mask = if sdf <= -0.6 {
+                1.0
+            } else if sdf >= 0.6 {
+                0.0
+            } else {
+                let t = (0.6 - sdf) / 1.2;
+                t * t * (3.0 - 2.0 * t)
+            };
+            if mask >= 0.999 {
+                continue;
+            }
+            let idx = ((y * icon.width + x) * 4) as usize;
+            if mask <= 0.001 {
+                icon.bgra_premul[idx] = 0;
+                icon.bgra_premul[idx + 1] = 0;
+                icon.bgra_premul[idx + 2] = 0;
+                icon.bgra_premul[idx + 3] = 0;
+            } else {
+                icon.bgra_premul[idx] = (icon.bgra_premul[idx] as f32 * mask).round() as u8;
+                icon.bgra_premul[idx + 1] =
+                    (icon.bgra_premul[idx + 1] as f32 * mask).round() as u8;
+                icon.bgra_premul[idx + 2] =
+                    (icon.bgra_premul[idx + 2] as f32 * mask).round() as u8;
+                icon.bgra_premul[idx + 3] =
+                    (icon.bgra_premul[idx + 3] as f32 * mask).round() as u8;
+            }
         }
     }
-
-    if let Some(icon) = load_shell_icon(item.target.trim(), size) {
-        return Some(icon);
-    }
-
-    Some(create_placeholder_icon(size))
 }
 
 fn load_custom_icon(spec: &str, size: i32) -> Option<CachedIcon> {
@@ -504,5 +556,28 @@ pub fn create_app_hicon(size: i32) -> HICON {
         }
         DeleteDC(hdc);
         hicon
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rounded_corner_mask_clears_corners_and_keeps_center() {
+        let size = 64;
+        let mut icon = CachedIcon {
+            width: size,
+            height: size,
+            bgra_premul: vec![255u8; (size * size * 4) as usize],
+        };
+        apply_rounded_corners(&mut icon, 22);
+        // Top-left corner should be transparent
+        assert_eq!(icon.bgra_premul[3], 0);
+        // Bottom-right corner should be transparent
+        assert_eq!(icon.bgra_premul[(size * size * 4 - 1) as usize], 0);
+        // Center pixel should remain opaque
+        let center_idx = (((size / 2) * size + (size / 2)) * 4 + 3) as usize;
+        assert_eq!(icon.bgra_premul[center_idx], 255);
     }
 }

@@ -13,7 +13,7 @@ use windows_sys::Win32::UI::Shell::{
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, DestroyIcon, DestroyMenu, GetCursorPos, PostMessageW,
-    SetForegroundWindow, TrackPopupMenuEx, HICON, MF_CHECKED, MF_SEPARATOR, MF_STRING,
+    SetForegroundWindow, TrackPopupMenuEx, HICON, MF_CHECKED, MF_POPUP, MF_SEPARATOR, MF_STRING,
     MF_UNCHECKED, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, WM_APP, WM_NULL,
 };
 
@@ -22,6 +22,7 @@ pub const WM_TRAYICON: u32 = WM_APP + 1;
 pub const CMD_ITEM_OPEN: u32 = 1001;
 pub const CMD_ITEM_LOCATION: u32 = 1002;
 pub const CMD_ITEM_REMOVE: u32 = 1003;
+pub const CMD_ITEM_EDIT: u32 = 1004;
 
 pub const CMD_OPEN_SETTINGS: u32 = 2000;
 pub const CMD_TOGGLE_SHOW: u32 = 2001;
@@ -34,7 +35,11 @@ pub const CMD_EXPORT_CONFIG: u32 = 2007;
 pub const CMD_IMPORT_CONFIG: u32 = 2008;
 pub const CMD_OPEN_CONFIG: u32 = 2009;
 pub const CMD_RELOAD_CONFIG: u32 = 2010;
+pub const CMD_TOGGLE_DESKTOP_ONLY: u32 = 2011;
 pub const CMD_EXIT: u32 = 2099;
+
+pub const CMD_GROUP_SWITCH_BASE: u32 = 3000;
+pub const CMD_ITEM_GROUP_BASE: u32 = 3200;
 
 pub struct TrayIcon {
     hwnd: HWND,
@@ -88,6 +93,8 @@ pub fn show_context_menu(
     settings: &DockSettings,
     is_visible: bool,
     clicked_app_item: bool,
+    groups: &[String],
+    item_group: &str,
 ) -> u32 {
     unsafe {
         let hmenu = CreatePopupMenu();
@@ -97,7 +104,19 @@ pub fn show_context_menu(
 
         if clicked_app_item {
             append_text(hmenu, CMD_ITEM_OPEN, "打开 (&O)", false);
+            append_text(hmenu, CMD_ITEM_EDIT, "编辑名称/备注/分组... (&E)", false);
             append_text(hmenu, CMD_ITEM_LOCATION, "打开文件位置 (&F)", false);
+            if !groups.is_empty() {
+                let sub = CreatePopupMenu();
+                if !sub.is_null() {
+                    append_text(sub, CMD_ITEM_GROUP_BASE, "默认 (不分组)", item_group.is_empty());
+                    for (i, g) in groups.iter().take(60).enumerate() {
+                        append_text(sub, CMD_ITEM_GROUP_BASE + 1 + i as u32, g, item_group == g);
+                    }
+                    let label = to_wide("移动到分组");
+                    AppendMenuW(hmenu, MF_POPUP | MF_STRING, sub as usize, label.as_ptr());
+                }
+            }
             if !settings.lock_items {
                 append_text(hmenu, CMD_ITEM_REMOVE, "从 Dock 移除 (&D)", false);
             }
@@ -111,9 +130,37 @@ pub fn show_context_menu(
             if is_visible { "隐藏 Dock" } else { "显示 Dock" },
             false,
         );
+
+        if !groups.is_empty() {
+            let sub = CreatePopupMenu();
+            if !sub.is_null() {
+                append_text(
+                    sub,
+                    CMD_GROUP_SWITCH_BASE,
+                    "全部",
+                    settings.active_group.is_empty(),
+                );
+                for (i, g) in groups.iter().take(60).enumerate() {
+                    append_text(
+                        sub,
+                        CMD_GROUP_SWITCH_BASE + 1 + i as u32,
+                        g,
+                        settings.active_group == *g,
+                    );
+                }
+                let label = to_wide("切换分组");
+                AppendMenuW(hmenu, MF_POPUP | MF_STRING, sub as usize, label.as_ptr());
+            }
+        }
         AppendMenuW(hmenu, MF_SEPARATOR, 0, ptr::null());
 
         append_text(hmenu, CMD_TOGGLE_AUTO_HIDE, "顶部自动隐藏", settings.auto_hide);
+        append_text(
+            hmenu,
+            CMD_TOGGLE_DESKTOP_ONLY,
+            "仅在桌面时弹出",
+            settings.desktop_only_hover,
+        );
         append_text(hmenu, CMD_TOGGLE_TOP_MOST, "窗口置顶", settings.always_on_top);
         append_text(hmenu, CMD_TOGGLE_LOCK, "锁定图标", settings.lock_items);
         append_text(

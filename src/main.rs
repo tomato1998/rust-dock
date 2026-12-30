@@ -5,6 +5,7 @@ mod config;
 mod dock;
 mod gdiplus;
 mod icon;
+mod item_editor;
 mod render;
 mod settings_ui;
 mod shortcut;
@@ -92,6 +93,7 @@ fn main() {
     unsafe {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     }
+    win_util::enable_visual_styles();
 
     // Single-instance guard (matches Inno Setup AppMutex)
     let mutex_name = to_wide(r"Local\RustDockSingleInstance");
