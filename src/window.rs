@@ -1,19 +1,23 @@
 use crate::autostart::{is_autostart_enabled, set_autostart};
 use crate::config::{AppConfig, DockItem, ItemKind};
-use crate::dock::{DockRuntime, DragState, HideState, DRAG_REMOVE_OFFSET_PX, DRAG_START_THRESHOLD_PX};
+use crate::dock::{DockRuntime, DragState, HideState, DRAG_START_THRESHOLD_PX};
 use crate::gdiplus::LayeredSurface;
 use crate::icon::create_app_hicon;
 use crate::render::render_dock;
+use crate::settings_ui::{
+    self, ACTION_EXPORT, ACTION_IMPORT, ACTION_RESET, WM_SETTINGS_ACTION, WM_SETTINGS_APPLY,
+    WM_SETTINGS_CLOSED,
+};
 use crate::shortcut::item_from_dropped_path;
 use crate::tray::{
     pick_export_path, pick_import_path, show_context_menu, TrayIcon, CMD_ADD_SEPARATOR, CMD_EXIT,
     CMD_EXPORT_CONFIG, CMD_IMPORT_CONFIG, CMD_ITEM_LOCATION, CMD_ITEM_OPEN, CMD_ITEM_REMOVE,
-    CMD_OPEN_CONFIG, CMD_RELOAD_CONFIG, CMD_TOGGLE_AUTOSTART, CMD_TOGGLE_AUTO_HIDE,
-    CMD_TOGGLE_LOCK, CMD_TOGGLE_SHOW, CMD_TOGGLE_TOP_MOST, WM_TRAYICON,
+    CMD_OPEN_CONFIG, CMD_OPEN_SETTINGS, CMD_RELOAD_CONFIG, CMD_TOGGLE_AUTOSTART,
+    CMD_TOGGLE_AUTO_HIDE, CMD_TOGGLE_LOCK, CMD_TOGGLE_SHOW, CMD_TOGGLE_TOP_MOST, WM_TRAYICON,
 };
 use crate::win_util::{
-    from_wide, get_monitor_rect, get_tick_ms, is_fullscreen_app_active, open_file_location,
-    shell_open, to_wide, trim_working_set,
+    from_wide, get_monitor_rect, get_tick_ms, get_time_sec, is_fullscreen_app_active,
+    open_file_location, shell_open, to_wide, trim_working_set,
 };
 use std::path::PathBuf;
 use std::ptr;
@@ -40,6 +44,7 @@ const WM_COPYDATA: u32 = 0x004A;
 
 pub struct DockApp {
     hwnd: HWND,
+    settings_hwnd: HWND,
     config_path: PathBuf,
     runtime: DockRuntime,
     surface: LayeredSurface,
@@ -75,6 +80,7 @@ impl DockApp {
 
         let mut app = Box::new(Self {
             hwnd: ptr::null_mut(),
+            settings_hwnd: ptr::null_mut(),
             config_path,
             runtime: DockRuntime::new(config, mon_rect, dpi_scale),
             surface: LayeredSurface::new(),
@@ -111,7 +117,6 @@ impl DockApp {
 
         unsafe {
             DragAcceptFiles(hwnd, 1);
-            // Allow drag-and-drop across integrity levels where permitted
             let _ = ChangeWindowMessageFilterEx(hwnd, WM_DROPFILES, MSGFLT_ALLOW, ptr::null_mut());
             let _ = ChangeWindowMessageFilterEx(hwnd, WM_COPYDATA, MSGFLT_ALLOW, ptr::null_mut());
             let _ = ChangeWindowMessageFilterEx(
@@ -122,7 +127,7 @@ impl DockApp {
             );
 
             ShowWindow(hwnd, SW_SHOWNOACTIVATE);
-            SetTimer(hwnd, TIMER_EDGE, 120, None);
+            SetTimer(hwnd, TIMER_EDGE, 100, None);
         }
 
         let tray_icon = create_app_hicon(32);
@@ -140,13 +145,13 @@ impl DockApp {
         let layout = self.runtime.compute_layout();
         render_dock(&mut self.surface, &self.runtime, &layout);
         self.surface
-            .commit_to_window(self.hwnd, layout.win_x, layout.win_y);
+            .commit_to_window(self.hwnd, layout.win_x, layout.win_y, layout.slide_alpha);
     }
 
     fn ensure_anim_timer(&mut self) {
         if !self.anim_timer_active {
-            unsafe { SetTimer(self.hwnd, TIMER_ANIM, 16, None) };
-            self.runtime.last_tick_ms = get_tick_ms();
+            unsafe { SetTimer(self.hwnd, TIMER_ANIM, 10, None) };
+            self.runtime.last_tick_sec = get_time_sec();
             self.anim_timer_active = true;
         }
     }
@@ -181,6 +186,12 @@ impl DockApp {
         let _ = self.runtime.config.save_to_path(&self.config_path);
     }
 
+    fn sync_settings_ui(&self) {
+        if !self.settings_hwnd.is_null() {
+            settings_ui::sync_from_config(self.settings_hwnd, &self.runtime.config);
+        }
+    }
+
     fn handle_edge_timer(&mut self) {
         if self.runtime.menu_open || self.runtime.drag_state.is_some() {
             return;
@@ -203,17 +214,13 @@ impl DockApp {
                 }
             }
             HideState::Showing | HideState::Visible => {
-                if self.runtime.is_cursor_over_active_dock(&layout, pt.x, pt.y) {
-                    let lx = (pt.x - layout.win_x) as f32;
-                    let ly = (pt.y - layout.win_y) as f32;
-                    self.runtime.update_hover(Some(lx), Some(ly));
-                    self.ensure_anim_timer();
-                } else {
+                if !self.runtime.is_cursor_over_active_dock(&layout, pt.x, pt.y) {
                     if self.runtime.hover_x.is_some() || self.runtime.hovered_index.is_some() {
                         self.runtime.update_hover(None, None);
                         self.ensure_anim_timer();
                     }
-                    if self.runtime.config.dock.auto_hide {
+                    // Keep dock open while Settings window is open so user sees live preview
+                    if self.runtime.config.dock.auto_hide && self.settings_hwnd.is_null() {
                         self.runtime.start_hide_countdown(now);
                         self.ensure_anim_timer();
                     }
@@ -231,8 +238,9 @@ impl DockApp {
     }
 
     fn handle_anim_timer(&mut self) {
-        let now = get_tick_ms();
-        let result = self.runtime.tick(now);
+        let now_sec = get_time_sec();
+        let now_ms = get_tick_ms();
+        let result = self.runtime.tick(now_sec, now_ms);
         if result.needs_redraw {
             self.redraw();
         }
@@ -284,20 +292,26 @@ impl DockApp {
 
     fn handle_mouse_move(&mut self, local_x: f32, local_y: f32) {
         let layout = self.runtime.compute_layout();
+        let remove_thresh = self.runtime.drag_remove_threshold_px();
+        let dpi_scale = self.runtime.dpi_scale;
 
         if let Some(drag) = self.runtime.drag_state.as_mut() {
             drag.curr_x = local_x;
             drag.curr_y = local_y;
             let dist = (local_x - drag.start_x).hypot(local_y - drag.start_y);
-            if !drag.active && dist >= DRAG_START_THRESHOLD_PX && !self.runtime.config.dock.lock_items
+            if !drag.active
+                && dist >= DRAG_START_THRESHOLD_PX
+                && !self.runtime.config.dock.lock_items
             {
                 drag.active = true;
             }
             if drag.active {
                 let shelf_bottom = layout.shelf_y + layout.shelf_h + layout.y_offset;
-                drag.will_remove = local_y > shelf_bottom + DRAG_REMOVE_OFFSET_PX;
+                drag.will_remove = local_y > shelf_bottom + remove_thresh;
 
-                if !drag.will_remove {
+                // Only reorder horizontally while near the dock bar so pulling straight down
+                // to remove does not accidentally shuffle neighbors first.
+                if !drag.will_remove && local_y <= shelf_bottom + 20.0 * dpi_scale {
                     let from = drag.item_index;
                     let mut target = self.runtime.insertion_index_for_x(&layout, local_x);
                     if target > from {
@@ -316,7 +330,10 @@ impl DockApp {
             }
         }
 
-        if matches!(self.runtime.hide_state, HideState::Hidden | HideState::Hiding { .. }) {
+        if matches!(
+            self.runtime.hide_state,
+            HideState::Hidden | HideState::Hiding { .. }
+        ) {
             if self.runtime.config.dock.pause_in_fullscreen && is_fullscreen_app_active() {
                 return;
             }
@@ -359,7 +376,6 @@ impl DockApp {
             return;
         }
 
-        // Normal click -> launch app with bounce
         if let Some(item) = self.runtime.config.items.get(drag.item_index) {
             if item.kind == ItemKind::App {
                 let target = item.target.clone();
@@ -368,6 +384,55 @@ impl DockApp {
                 self.runtime.trigger_bounce(drag.item_index);
                 self.ensure_anim_timer();
                 shell_open(&target, &args, &working_dir);
+            }
+        }
+    }
+
+    fn open_settings(&mut self) {
+        self.runtime.show();
+        self.ensure_anim_timer();
+        self.settings_hwnd = settings_ui::open_or_focus(
+            self.settings_hwnd,
+            self.hwnd,
+            &self.runtime.config,
+            self.runtime.dpi_scale,
+        );
+    }
+
+    fn do_export_config(&mut self) {
+        if let Some(dest) = pick_export_path(if self.settings_hwnd.is_null() {
+            self.hwnd
+        } else {
+            self.settings_hwnd
+        }) {
+            match self.runtime.config.export_to_path(&dest) {
+                Ok(()) => {
+                    let msg = format!("配置文件已导出至：\n{}", dest.display());
+                    show_message(self.hwnd, "RustDock 导出成功", &msg, false);
+                }
+                Err(err) => show_message(self.hwnd, "RustDock 导出失败", &err, true),
+            }
+        }
+    }
+
+    fn do_import_config(&mut self) {
+        if let Some(src) = pick_import_path(if self.settings_hwnd.is_null() {
+            self.hwnd
+        } else {
+            self.settings_hwnd
+        }) {
+            match AppConfig::import_from_path(&src) {
+                Ok(cfg) => {
+                    let mon_rect = get_monitor_rect(cfg.dock.monitor);
+                    self.runtime.apply_config(cfg, mon_rect, true);
+                    self.apply_topmost();
+                    self.save_config();
+                    self.sync_settings_ui();
+                    self.runtime.show();
+                    self.ensure_anim_timer();
+                    self.redraw();
+                }
+                Err(err) => show_message(self.hwnd, "RustDock 导入失败", &err, true),
             }
         }
     }
@@ -409,6 +474,7 @@ impl DockApp {
                     self.redraw();
                 }
             }
+            CMD_OPEN_SETTINGS => self.open_settings(),
             CMD_TOGGLE_SHOW => {
                 if self.runtime.slide_progress > 0.2 {
                     self.runtime.force_hide();
@@ -424,22 +490,26 @@ impl DockApp {
                     self.runtime.show();
                 }
                 self.save_config();
+                self.sync_settings_ui();
                 self.ensure_anim_timer();
             }
             CMD_TOGGLE_TOP_MOST => {
                 self.runtime.config.dock.always_on_top = !self.runtime.config.dock.always_on_top;
                 self.apply_topmost();
                 self.save_config();
+                self.sync_settings_ui();
             }
             CMD_TOGGLE_LOCK => {
                 self.runtime.config.dock.lock_items = !self.runtime.config.dock.lock_items;
                 self.save_config();
+                self.sync_settings_ui();
             }
             CMD_TOGGLE_AUTOSTART => {
                 let target = !is_autostart_enabled();
                 if let Err(err) = set_autostart(target) {
                     show_message(self.hwnd, "RustDock", &err, true);
                 }
+                self.sync_settings_ui();
             }
             CMD_ADD_SEPARATOR => {
                 let insert_at = clicked_item
@@ -449,31 +519,8 @@ impl DockApp {
                 self.save_config();
                 self.redraw();
             }
-            CMD_EXPORT_CONFIG => {
-                if let Some(dest) = pick_export_path(self.hwnd) {
-                    match self.runtime.config.export_to_path(&dest) {
-                        Ok(()) => {
-                            let msg = format!("配置文件已导出至：\n{}", dest.display());
-                            show_message(self.hwnd, "RustDock 导出成功", &msg, false);
-                        }
-                        Err(err) => show_message(self.hwnd, "RustDock 导出失败", &err, true),
-                    }
-                }
-            }
-            CMD_IMPORT_CONFIG => {
-                if let Some(src) = pick_import_path(self.hwnd) {
-                    match AppConfig::import_from_path(&src) {
-                        Ok(cfg) => {
-                            let mon_rect = get_monitor_rect(cfg.dock.monitor);
-                            self.runtime.apply_config(cfg, mon_rect);
-                            self.apply_topmost();
-                            self.save_config();
-                            self.redraw();
-                        }
-                        Err(err) => show_message(self.hwnd, "RustDock 导入失败", &err, true),
-                    }
-                }
-            }
+            CMD_EXPORT_CONFIG => self.do_export_config(),
+            CMD_IMPORT_CONFIG => self.do_import_config(),
             CMD_OPEN_CONFIG => {
                 if !self.config_path.exists() {
                     self.save_config();
@@ -484,8 +531,9 @@ impl DockApp {
             CMD_RELOAD_CONFIG => match AppConfig::load_from_path(&self.config_path) {
                 Ok(cfg) => {
                     let mon_rect = get_monitor_rect(cfg.dock.monitor);
-                    self.runtime.apply_config(cfg, mon_rect);
+                    self.runtime.apply_config(cfg, mon_rect, true);
                     self.apply_topmost();
+                    self.sync_settings_ui();
                     self.redraw();
                 }
                 Err(err) => show_message(self.hwnd, "RustDock 重载失败", &err, true),
@@ -579,6 +627,48 @@ unsafe extern "system" fn wnd_proc(
             app.handle_context_menu(clicked);
             0
         }
+        WM_SETTINGS_APPLY => {
+            if lparam != 0 {
+                let cfg = (*(lparam as *const AppConfig)).clone();
+                let reload_and_save = wparam != 0;
+                let mon_rect = get_monitor_rect(cfg.dock.monitor);
+                app.runtime.apply_config(cfg, mon_rect, reload_and_save);
+                app.apply_topmost();
+                app.runtime.show();
+                app.ensure_anim_timer();
+                app.redraw();
+                if reload_and_save {
+                    app.save_config();
+                }
+            }
+            0
+        }
+        WM_SETTINGS_ACTION => {
+            match wparam {
+                ACTION_EXPORT => app.do_export_config(),
+                ACTION_IMPORT => app.do_import_config(),
+                ACTION_RESET => {
+                    let mut reset = AppConfig::default_starter();
+                    // Keep user's current dock items when resetting appearance & behavior
+                    reset.items = app.runtime.config.items.clone();
+                    let mon_rect = get_monitor_rect(reset.dock.monitor);
+                    app.runtime.apply_config(reset, mon_rect, true);
+                    app.apply_topmost();
+                    app.save_config();
+                    app.sync_settings_ui();
+                    app.runtime.show();
+                    app.ensure_anim_timer();
+                    app.redraw();
+                }
+                _ => {}
+            }
+            0
+        }
+        WM_SETTINGS_CLOSED => {
+            app.settings_hwnd = ptr::null_mut();
+            app.save_config();
+            0
+        }
         WM_TRAYICON => {
             let event = (lparam & 0xFFFF) as u32;
             match event {
@@ -602,6 +692,10 @@ unsafe extern "system" fn wnd_proc(
             0
         }
         WM_DESTROY => {
+            if !app.settings_hwnd.is_null() {
+                DestroyWindow(app.settings_hwnd);
+                app.settings_hwnd = ptr::null_mut();
+            }
             KillTimer(hwnd, TIMER_ANIM);
             KillTimer(hwnd, TIMER_EDGE);
             app.tray.take();

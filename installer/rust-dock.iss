@@ -1,5 +1,5 @@
 #define MyAppName "RustDock"
-#define MyAppVersion "0.1.0"
+#define MyAppVersion "0.2.0"
 #define MyAppPublisher "tomato1998"
 #define MyAppURL "https://github.com/tomato1998/rust-dock"
 #define MyAppExeName "rust-dock.exe"

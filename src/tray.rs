@@ -23,6 +23,7 @@ pub const CMD_ITEM_OPEN: u32 = 1001;
 pub const CMD_ITEM_LOCATION: u32 = 1002;
 pub const CMD_ITEM_REMOVE: u32 = 1003;
 
+pub const CMD_OPEN_SETTINGS: u32 = 2000;
 pub const CMD_TOGGLE_SHOW: u32 = 2001;
 pub const CMD_TOGGLE_AUTO_HIDE: u32 = 2002;
 pub const CMD_TOGGLE_TOP_MOST: u32 = 2003;
@@ -103,6 +104,7 @@ pub fn show_context_menu(
             AppendMenuW(hmenu, MF_SEPARATOR, 0, ptr::null());
         }
 
+        append_text(hmenu, CMD_OPEN_SETTINGS, "设置... (&S)", false);
         append_text(
             hmenu,
             CMD_TOGGLE_SHOW,

@@ -28,11 +28,14 @@ pub struct DockSettings {
 pub struct AppearanceSettings {
     pub theme: String,
     pub icon_size: i32,
+    pub hover_zoom_enabled: bool,
     pub hover_scale: f32,
     pub icon_spacing: i32,
     pub padding_x: i32,
     pub padding_y: i32,
     pub corner_radius: i32,
+    pub show_background: bool,
+    pub show_border: bool,
     pub opacity: u8,
     pub bg_color: String,
     pub border_color: String,
@@ -69,7 +72,7 @@ impl Default for DockSettings {
             monitor: 0,
             trigger_height: 4,
             hide_delay_ms: 450,
-            anim_ms: 200,
+            anim_ms: 240,
         }
     }
 }
@@ -79,11 +82,14 @@ impl Default for AppearanceSettings {
         Self {
             theme: "dark".to_string(),
             icon_size: 48,
+            hover_zoom_enabled: true,
             hover_scale: 1.5,
             icon_spacing: 10,
             padding_x: 14,
             padding_y: 8,
             corner_radius: 16,
+            show_background: false,
+            show_border: false,
             opacity: 215,
             bg_color: "#1A1C23".to_string(),
             border_color: "#3A3F52".to_string(),
@@ -160,7 +166,7 @@ impl AppConfig {
         self.dock.hide_delay_ms = self.dock.hide_delay_ms.clamp(50, 5000);
         self.dock.anim_ms = self.dock.anim_ms.clamp(40, 1000);
         self.appearance.icon_size = self.appearance.icon_size.clamp(24, 96);
-        self.appearance.hover_scale = self.appearance.hover_scale.clamp(1.0, 2.5);
+        self.appearance.hover_scale = self.appearance.hover_scale.clamp(1.0, 2.2);
         self.appearance.icon_spacing = self.appearance.icon_spacing.clamp(2, 32);
         self.appearance.padding_x = self.appearance.padding_x.clamp(4, 48);
         self.appearance.padding_y = self.appearance.padding_y.clamp(4, 32);
@@ -181,12 +187,15 @@ impl AppConfig {
 #   monitor             = 0      # 显示器索引（0 为主屏）
 #   trigger_height      = 4      # 顶部唤醒热区高度 (px)
 #   hide_delay_ms       = 450    # 鼠标移开后隐藏延迟 (ms)
-#   anim_ms             = 200    # 滑入/滑出动画时长 (ms)
+#   anim_ms             = 240    # 滑入/滑出动画时长 (ms)
 #
 # [appearance]
 #   theme               = \"dark\"    # 主题预设: \"dark\" / \"light\" / \"custom\"
 #   icon_size           = 48        # 基础图标尺寸 (px)
-#   hover_scale         = 1.5       # 悬停放大倍数
+#   hover_zoom_enabled  = true      # 启用鼠标滑动放大
+#   hover_scale         = 1.5       # 悬停放大倍数 (1.0 - 2.2)
+#   show_background     = false     # 显示半透明底栏背景
+#   show_border         = false     # 显示底栏边框
 #   opacity             = 215       # 背景透明度 (0-255)
 #   bg_color            = \"#1A1C23\" # custom/dark 背景色
 #   border_color        = \"#3A3F52\" # 边框高光色
@@ -358,5 +367,26 @@ mod tests {
         assert!(!cfg.dock.auto_hide);
         assert!(cfg.dock.always_on_top);
         assert_eq!(cfg.appearance.icon_size, 48);
+        assert!(!cfg.appearance.show_background);
+        assert!(!cfg.appearance.show_border);
+        assert!(cfg.appearance.hover_zoom_enabled);
+    }
+
+    #[test]
+    fn upgrades_v01_toml_without_border_or_background_fields() {
+        let raw = r#"
+[dock]
+auto_hide = true
+
+[appearance]
+icon_size = 52
+hover_scale = 1.6
+opacity = 215
+"#;
+        let cfg: AppConfig = toml::from_str(raw).expect("v0.1 toml should parse");
+        assert_eq!(cfg.appearance.icon_size, 52);
+        assert!(!cfg.appearance.show_background);
+        assert!(!cfg.appearance.show_border);
+        assert!(cfg.appearance.hover_zoom_enabled);
     }
 }

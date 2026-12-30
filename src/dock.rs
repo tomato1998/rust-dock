@@ -3,7 +3,7 @@ use crate::icon::{load_item_icon, CachedIcon};
 use std::f32::consts::PI;
 
 pub const DRAG_START_THRESHOLD_PX: f32 = 8.0;
-pub const DRAG_REMOVE_OFFSET_PX: f32 = 76.0;
+pub const DRAG_REMOVE_OFFSET_PX: f32 = 36.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HideState {
@@ -20,7 +20,6 @@ pub struct SlotLayout {
     pub y: f32,
     pub width: f32,
     pub height: f32,
-    pub is_separator: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -37,6 +36,7 @@ pub struct DockLayout {
     pub base_icon: f32,
     pub max_icon: f32,
     pub y_offset: f32,
+    pub slide_alpha: u8,
     pub trigger_w: f32,
     pub trigger_h: f32,
 }
@@ -67,13 +67,15 @@ pub struct DockRuntime {
     pub hide_state: HideState,
     pub slide_progress: f32, // 0.0 = hidden, 1.0 = fully visible
     pub hover_x: Option<f32>,
+    pub smooth_hover_x: Option<f32>,
+    pub hover_blend: f32, // 0.0 = no hover magnification, 1.0 = full magnification
     pub hovered_index: Option<usize>,
     pub drag_state: Option<DragState>,
     pub dpi_scale: f32,
     pub menu_open: bool,
     pub memory_trimmed: bool,
     pub monitor_rect: (i32, i32, i32, i32),
-    pub last_tick_ms: u64,
+    pub last_tick_sec: f64,
 }
 
 impl DockRuntime {
@@ -92,13 +94,15 @@ impl DockRuntime {
             },
             slide_progress: if auto_hide { 0.0 } else { 1.0 },
             hover_x: None,
+            smooth_hover_x: None,
+            hover_blend: 0.0,
             hovered_index: None,
             drag_state: None,
             dpi_scale: dpi_scale.clamp(1.0, 3.0),
             menu_open: false,
             memory_trimmed: false,
             monitor_rect,
-            last_tick_ms: 0,
+            last_tick_sec: 0.0,
         };
         runtime.reload_all_icons();
         runtime
@@ -119,18 +123,31 @@ impl DockRuntime {
         self.bounces.resize(self.config.items.len(), 0.0);
     }
 
-    pub fn apply_config(&mut self, mut config: AppConfig, monitor_rect: (i32, i32, i32, i32)) {
+    pub fn apply_config(
+        &mut self,
+        mut config: AppConfig,
+        monitor_rect: (i32, i32, i32, i32),
+        reload_icons: bool,
+    ) {
         config.sanitize();
+        let count_changed = config.items.len() != self.config.items.len();
         self.config = config;
         self.monitor_rect = monitor_rect;
         if !self.config.dock.auto_hide {
             self.hide_state = HideState::Visible;
             self.slide_progress = 1.0;
         }
+        if !self.config.appearance.hover_zoom_enabled {
+            self.hover_blend = 0.0;
+        }
         self.drag_state = None;
         self.hovered_index = None;
-        self.hover_x = None;
-        self.reload_all_icons();
+        if reload_icons || count_changed {
+            self.reload_all_icons();
+        } else {
+            self.scales.resize(self.config.items.len(), 1.0);
+            self.bounces.resize(self.config.items.len(), 0.0);
+        }
     }
 
     pub fn insert_item(&mut self, index: usize, item: DockItem) -> bool {
@@ -153,7 +170,7 @@ impl DockRuntime {
         self.config.items.insert(pos, item);
         self.icons.insert(pos, icon);
         self.scales.insert(pos, 1.0);
-        self.bounces.insert(pos, 1.0); // slight welcome bounce
+        self.bounces.insert(pos, 1.0);
         true
     }
 
@@ -217,25 +234,68 @@ impl DockRuntime {
         self.hide_state = HideState::Hiding { since_ms: 0 };
     }
 
-    pub fn compute_target_scale(&self, slot_center_x: f32, hover_x: Option<f32>) -> f32 {
+    /// Computes each item's static rest center X inside `win_w` (scale = 1.0 for all items).
+    /// Evaluating magnification against rest positions eliminates feedback oscillation while
+    /// gliding the cursor across icons.
+    fn compute_rest_centers(&self, win_w: i32) -> Vec<f32> {
+        let s = self.dpi_scale;
+        let base_icon = (self.config.appearance.icon_size as f32) * s;
+        let spacing = (self.config.appearance.icon_spacing as f32) * s;
+        let sep_w = 10.0 * s;
+
+        let mut rest_content_w = 0.0f32;
+        for (i, item) in self.config.items.iter().enumerate() {
+            if i > 0 {
+                rest_content_w += spacing;
+            }
+            rest_content_w += if item.kind == ItemKind::Separator {
+                sep_w
+            } else {
+                base_icon
+            };
+        }
+
+        let mut cursor_x = (win_w as f32 - rest_content_w) * 0.5;
+        let mut centers = Vec::with_capacity(self.config.items.len());
+        for item in &self.config.items {
+            let w = if item.kind == ItemKind::Separator {
+                sep_w
+            } else {
+                base_icon
+            };
+            centers.push(cursor_x + w * 0.5);
+            cursor_x += w + spacing;
+        }
+        centers
+    }
+
+    pub fn compute_target_scale(&self, rest_center_x: f32, hover_x: Option<f32>) -> f32 {
+        if !self.config.appearance.hover_zoom_enabled || self.hover_blend <= 0.001 {
+            return 1.0;
+        }
         let Some(hx) = hover_x else {
             return 1.0;
         };
         let pitch = (self.config.appearance.icon_size + self.config.appearance.icon_spacing) as f32
             * self.dpi_scale;
-        let radius = (pitch * 2.2).max(1.0);
-        let d = (slot_center_x - hx).abs() / radius;
+        let radius = (pitch * 2.35).max(1.0);
+        let d = (rest_center_x - hx).abs() / radius;
         if d >= 1.0 {
             return 1.0;
         }
         let max_s = self.config.appearance.hover_scale.max(1.0);
-        1.0 + (max_s - 1.0) * 0.5 * (1.0 + (PI * d).cos())
+        let bell = 0.5 * (1.0 + (PI * d).cos());
+        1.0 + (max_s - 1.0) * self.hover_blend * bell
     }
 
     pub fn compute_layout(&self) -> DockLayout {
         let s = self.dpi_scale;
         let base_icon = (self.config.appearance.icon_size as f32) * s;
-        let max_scale = self.config.appearance.hover_scale.max(1.0);
+        let max_scale = if self.config.appearance.hover_zoom_enabled {
+            self.config.appearance.hover_scale.max(1.0)
+        } else {
+            1.0
+        };
         let max_icon = base_icon * max_scale;
         let spacing = (self.config.appearance.icon_spacing as f32) * s;
         let pad_x = (self.config.appearance.padding_x as f32) * s;
@@ -245,37 +305,45 @@ impl DockRuntime {
         let label_reserve = if self.config.appearance.show_labels {
             34.0 * s
         } else {
-            8.0 * s
+            10.0 * s
         };
-        let side_shadow = 22.0 * s;
-        let bottom_shadow = 20.0 * s;
+        let side_margin = 24.0 * s;
+        // Reserve enough vertical space to pull icons downward past the delete threshold
+        // and display the "松手移除" indicator without clipping.
+        let drag_bottom_reserve = label_reserve.max(58.0 * s) + 32.0 * s;
 
         let item_count = self.config.items.len();
 
-        // Compute current content width with live scales
         let mut content_w = 0.0f32;
-        let mut max_content_w = 0.0f32;
+        let mut rest_content_w = 0.0f32;
         for (i, item) in self.config.items.iter().enumerate() {
             if i > 0 {
                 content_w += spacing;
-                max_content_w += spacing;
+                rest_content_w += spacing;
             }
             if item.kind == ItemKind::Separator {
                 content_w += sep_w;
-                max_content_w += sep_w;
+                rest_content_w += sep_w;
             } else {
                 let sc = self.scales.get(i).copied().unwrap_or(1.0);
                 content_w += base_icon * sc;
-                max_content_w += base_icon * (1.0 + (max_scale - 1.0) * 0.65);
+                rest_content_w += base_icon;
             }
         }
         if item_count == 0 {
-            let empty_w = 180.0 * s;
+            let empty_w = 210.0 * s;
             content_w = empty_w;
-            max_content_w = empty_w;
-        } else {
-            max_content_w = max_content_w.max(content_w) + max_icon * 0.6;
+            rest_content_w = empty_w;
         }
+
+        // Constant static window width independent of live hover scales so hovering never
+        // resizes the layered window or reallocates the DIB surface.
+        let zoom_extra_w = if item_count > 0 && self.config.appearance.hover_zoom_enabled {
+            base_icon * (max_scale - 1.0) * 2.8
+        } else {
+            0.0
+        };
+        let max_content_w = rest_content_w + zoom_extra_w;
 
         let shelf_w = content_w + pad_x * 2.0;
         let shelf_h = base_icon + pad_y * 2.0;
@@ -283,12 +351,11 @@ impl DockRuntime {
         let (ml, mt, mr, _mb) = self.monitor_rect;
         let mon_w = (mr - ml).max(400);
 
-        let win_w = ((max_content_w + pad_x * 2.0 + side_shadow * 2.0).ceil() as i32)
-            .max((260.0 * s) as i32)
+        let win_w = ((max_content_w + pad_x * 2.0 + side_margin * 2.0).ceil() as i32)
+            .max((280.0 * s) as i32)
             .min(mon_w);
-        let win_h = ((top_margin + pad_y * 2.0 + max_icon + label_reserve + bottom_shadow).ceil()
-            as i32)
-            .max((96.0 * s) as i32);
+        let win_h = ((top_margin + pad_y * 2.0 + max_icon + drag_bottom_reserve).ceil() as i32)
+            .max((136.0 * s) as i32);
 
         let win_x = ml + (mon_w - win_w) / 2;
         let win_y = mt;
@@ -296,9 +363,19 @@ impl DockRuntime {
         let shelf_x = (win_w as f32 - shelf_w) * 0.5;
         let shelf_y = top_margin;
 
-        let eased = ease_out_cubic(self.slide_progress.clamp(0.0, 1.0));
-        let hidden_travel = top_margin + shelf_h + 10.0 * s;
+        let p = self.slide_progress.clamp(0.0, 1.0);
+        let eased = match self.hide_state {
+            HideState::Hiding { .. } => ease_in_out_cubic(p),
+            _ => ease_out_quint(p),
+        };
+        let hidden_travel = top_margin + shelf_h + 12.0 * s;
         let y_offset = -hidden_travel * (1.0 - eased);
+
+        let slide_alpha = if p <= 0.005 || p >= 0.995 {
+            255
+        } else {
+            ((p * 1.45).clamp(0.0, 1.0) * 255.0).round() as u8
+        };
 
         let mut slots = Vec::with_capacity(item_count);
         let mut cursor_x = shelf_x + pad_x;
@@ -310,7 +387,6 @@ impl DockRuntime {
                     y: shelf_y + pad_y + base_icon * 0.14,
                     width: sep_w,
                     height: base_icon * 0.72,
-                    is_separator: true,
                 });
                 cursor_x += sep_w + spacing;
             } else {
@@ -322,13 +398,12 @@ impl DockRuntime {
                     y: shelf_y + pad_y,
                     width: sz,
                     height: sz,
-                    is_separator: false,
                 });
                 cursor_x += sz + spacing;
             }
         }
 
-        let trigger_w = shelf_w.max(180.0 * s).min(win_w as f32);
+        let trigger_w = (rest_content_w + pad_x * 2.0).max(200.0 * s).min(win_w as f32);
         let trigger_h = (self.config.dock.trigger_height as f32 * s).max(3.0);
 
         DockLayout {
@@ -344,6 +419,7 @@ impl DockRuntime {
             base_icon,
             max_icon,
             y_offset,
+            slide_alpha,
             trigger_w,
             trigger_h,
         }
@@ -377,7 +453,16 @@ impl DockRuntime {
         self.config.items.len()
     }
 
-    pub fn is_cursor_in_trigger_zone(&self, layout: &DockLayout, screen_x: i32, screen_y: i32) -> bool {
+    pub fn drag_remove_threshold_px(&self) -> f32 {
+        DRAG_REMOVE_OFFSET_PX * self.dpi_scale
+    }
+
+    pub fn is_cursor_in_trigger_zone(
+        &self,
+        layout: &DockLayout,
+        screen_x: i32,
+        screen_y: i32,
+    ) -> bool {
         let trigger_left = layout.win_x + ((layout.win_w as f32 - layout.trigger_w) * 0.5) as i32;
         let trigger_right = trigger_left + layout.trigger_w.ceil() as i32;
         let trigger_bottom = layout.win_y + layout.trigger_h.ceil() as i32;
@@ -387,12 +472,17 @@ impl DockRuntime {
             && screen_y <= trigger_bottom
     }
 
-    pub fn is_cursor_over_active_dock(&self, layout: &DockLayout, screen_x: i32, screen_y: i32) -> bool {
+    pub fn is_cursor_over_active_dock(
+        &self,
+        layout: &DockLayout,
+        screen_x: i32,
+        screen_y: i32,
+    ) -> bool {
         let lx = (screen_x - layout.win_x) as f32;
         let ly = (screen_y - layout.win_y) as f32;
-        let margin = 12.0 * self.dpi_scale;
+        let margin = 14.0 * self.dpi_scale;
         let bottom_ext = if self.hovered_index.is_some() {
-            layout.max_icon - layout.base_icon + 20.0 * self.dpi_scale
+            layout.max_icon - layout.base_icon + 24.0 * self.dpi_scale
         } else {
             16.0 * self.dpi_scale
         };
@@ -405,6 +495,11 @@ impl DockRuntime {
     pub fn update_hover(&mut self, local_x: Option<f32>, local_y: Option<f32>) {
         let layout = self.compute_layout();
         self.hover_x = local_x;
+        if let Some(hx) = local_x {
+            if self.smooth_hover_x.is_none() {
+                self.smooth_hover_x = Some(hx);
+            }
+        }
         self.hovered_index = match (local_x, local_y) {
             (Some(lx), Some(ly)) => self
                 .hit_test_slot(&layout, lx, ly)
@@ -413,13 +508,13 @@ impl DockRuntime {
         };
     }
 
-    pub fn tick(&mut self, now_ms: u64) -> TickResult {
-        let dt = if self.last_tick_ms == 0 {
+    pub fn tick(&mut self, now_sec: f64, now_ms: u64) -> TickResult {
+        let dt = if self.last_tick_sec <= 0.0 {
             0.016
         } else {
-            ((now_ms.saturating_sub(self.last_tick_ms)) as f32 / 1000.0).clamp(0.001, 0.05)
+            (now_sec - self.last_tick_sec).clamp(0.001, 0.05) as f32
         };
-        self.last_tick_ms = now_ms;
+        self.last_tick_sec = now_sec;
 
         let mut needs_redraw = false;
         let mut keep_animating = false;
@@ -431,7 +526,7 @@ impl DockRuntime {
             HideState::Showing => {
                 let prev = self.slide_progress;
                 self.slide_progress = (self.slide_progress + dt * anim_speed).min(1.0);
-                if (self.slide_progress - prev).abs() > 0.0005 {
+                if (self.slide_progress - prev).abs() > 0.0004 {
                     needs_redraw = true;
                 }
                 if self.slide_progress >= 0.999 {
@@ -448,14 +543,16 @@ impl DockRuntime {
                     needs_redraw = true;
                 } else if now_ms.saturating_sub(since_ms) >= self.config.dock.hide_delay_ms as u64 {
                     let prev = self.slide_progress;
-                    self.slide_progress = (self.slide_progress - dt * anim_speed * 1.15).max(0.0);
-                    if (self.slide_progress - prev).abs() > 0.0005 {
+                    self.slide_progress = (self.slide_progress - dt * anim_speed * 1.1).max(0.0);
+                    if (self.slide_progress - prev).abs() > 0.0004 {
                         needs_redraw = true;
                     }
                     if self.slide_progress <= 0.001 {
                         self.slide_progress = 0.0;
                         self.hide_state = HideState::Hidden;
                         self.hover_x = None;
+                        self.smooth_hover_x = None;
+                        self.hover_blend = 0.0;
                         self.hovered_index = None;
                         just_settled_hidden = true;
                     } else {
@@ -468,37 +565,63 @@ impl DockRuntime {
             HideState::Hidden | HideState::Visible => {}
         }
 
-        // 2. Icon magnification easing
-        let layout_snapshot = self.compute_layout();
-        let hover_x = if self.drag_state.as_ref().is_some_and(|d| d.active) {
-            None
-        } else {
-            self.hover_x
-        };
-        let scale_lerp = (dt * 18.0).min(1.0);
-        for (i, slot) in layout_snapshot.slots.iter().enumerate() {
-            let target = if slot.is_separator {
+        // 2. Smooth cursor tracking & hover blend (frame-rate independent exponential smoothing)
+        let drag_active = self.drag_state.as_ref().is_some_and(|d| d.active);
+        let target_blend =
+            if self.hover_x.is_some() && !drag_active && self.config.appearance.hover_zoom_enabled {
                 1.0
             } else {
-                let center = slot.x + slot.width * 0.5;
-                self.compute_target_scale(center, hover_x)
+                0.0
+            };
+        let blend_alpha = 1.0 - (-16.0 * dt).exp();
+        let next_blend = self.hover_blend + (target_blend - self.hover_blend) * blend_alpha;
+        if (next_blend - self.hover_blend).abs() > 0.001 {
+            self.hover_blend = next_blend;
+            keep_animating = true;
+        } else {
+            self.hover_blend = target_blend;
+        }
+
+        if let Some(tx) = self.hover_x {
+            let x_alpha = 1.0 - (-28.0 * dt).exp();
+            let curr = self.smooth_hover_x.unwrap_or(tx);
+            let next = curr + (tx - curr) * x_alpha;
+            if (next - curr).abs() > 0.15 {
+                self.smooth_hover_x = Some(next);
+                keep_animating = true;
+            } else {
+                self.smooth_hover_x = Some(tx);
+            }
+        } else if self.hover_blend <= 0.002 {
+            self.smooth_hover_x = None;
+        }
+
+        // 3. Rest-position cosine magnification easing (zero feedback oscillation)
+        let layout_snapshot = self.compute_layout();
+        let rest_centers = self.compute_rest_centers(layout_snapshot.win_w);
+        let scale_alpha = 1.0 - (-18.0 * dt).exp();
+        for (i, item) in self.config.items.iter().enumerate() {
+            let target = if item.kind == ItemKind::Separator {
+                1.0
+            } else {
+                self.compute_target_scale(rest_centers[i], self.smooth_hover_x)
             };
             let current = self.scales[i];
-            let next = current + (target - current) * scale_lerp;
-            if (next - current).abs() > 0.002 {
+            let next = current + (target - current) * scale_alpha;
+            if (next - current).abs() > 0.0008 {
                 self.scales[i] = next;
                 needs_redraw = true;
                 keep_animating = true;
-            } else if (target - current).abs() > 0.0005 {
+            } else if (target - current).abs() > 0.0002 {
                 self.scales[i] = target;
                 needs_redraw = true;
             }
         }
 
-        // 3. Click bounce animations
+        // 4. Click bounce animations
         for b in &mut self.bounces {
             if *b > 0.0 {
-                *b = (*b - dt * 2.6).max(0.0);
+                *b = (*b - dt * 2.5).max(0.0);
                 needs_redraw = true;
                 if *b > 0.0 {
                     keep_animating = true;
@@ -518,15 +641,23 @@ impl DockRuntime {
         if t <= 0.0 {
             return 0.0;
         }
-        // Smooth downward elastic hop since the dock hangs from the top edge
         let phase = 1.0 - t;
         (phase * PI * 2.0).sin().abs() * t * 14.0 * self.dpi_scale
     }
 }
 
-pub fn ease_out_cubic(t: f32) -> f32 {
+pub fn ease_out_quint(t: f32) -> f32 {
     let u = 1.0 - t.clamp(0.0, 1.0);
-    1.0 - u * u * u
+    1.0 - u * u * u * u * u
+}
+
+pub fn ease_in_out_cubic(t: f32) -> f32 {
+    let x = t.clamp(0.0, 1.0);
+    if x < 0.5 {
+        4.0 * x * x * x
+    } else {
+        1.0 - (-2.0 * x + 2.0).powi(3) / 2.0
+    }
 }
 
 #[cfg(test)]
@@ -547,25 +678,43 @@ mod tests {
             hide_state: HideState::Hidden,
             slide_progress: 0.0,
             hover_x: None,
+            smooth_hover_x: None,
+            hover_blend: 0.0,
             hovered_index: None,
             drag_state: None,
             dpi_scale: 1.0,
             menu_open: false,
             memory_trimmed: false,
             monitor_rect: (0, 0, 1920, 1080),
-            last_tick_ms: 0,
+            last_tick_sec: 0.0,
         }
     }
 
     #[test]
     fn cosine_magnification_peaks_at_cursor_and_clamps_to_one() {
-        let rt = test_runtime();
+        let mut rt = test_runtime();
+        rt.hover_blend = 1.0;
         let center = rt.compute_target_scale(500.0, Some(500.0));
         let near = rt.compute_target_scale(540.0, Some(500.0));
         let far = rt.compute_target_scale(900.0, Some(500.0));
         assert!((center - rt.config.appearance.hover_scale).abs() < 0.001);
         assert!(near > 1.0 && near < center);
         assert!((far - 1.0).abs() < 0.001);
+
+        // Disabled zoom returns 1.0
+        rt.config.appearance.hover_zoom_enabled = false;
+        assert!((rt.compute_target_scale(500.0, Some(500.0)) - 1.0).abs() < 0.001);
+    }
+
+    #[test]
+    fn window_width_stays_constant_during_magnification() {
+        let mut rt = test_runtime();
+        rt.slide_progress = 1.0;
+        rt.hide_state = HideState::Visible;
+        let w_rest = rt.compute_layout().win_w;
+        rt.scales = vec![1.5; rt.config.items.len()];
+        let w_zoom = rt.compute_layout().win_w;
+        assert_eq!(w_rest, w_zoom);
     }
 
     #[test]
@@ -575,21 +724,21 @@ mod tests {
 
         rt.show();
         assert_eq!(rt.hide_state, HideState::Showing);
-        for step in 1..=10 {
-            rt.tick(step * 25);
+        for step in 1..=12 {
+            rt.tick(step as f64 * 0.025, step * 25);
         }
         assert_eq!(rt.hide_state, HideState::Visible);
         assert!((rt.slide_progress - 1.0).abs() < 0.001);
 
         rt.start_hide_countdown(300);
-        matches!(rt.hide_state, HideState::Hiding { since_ms: 300 });
-        // Before delay finishes, still visible
-        rt.tick(350);
+        assert!(matches!(rt.hide_state, HideState::Hiding { since_ms: 300 }));
+        rt.tick(0.35, 350);
         assert!((rt.slide_progress - 1.0).abs() < 0.001);
-        // Advance past delay and animation
+
         let mut settled = false;
-        for step in 1..=20 {
-            let res = rt.tick(500 + step * 25);
+        for step in 1..=24 {
+            let ms = 500 + step * 25;
+            let res = rt.tick(ms as f64 * 0.001, ms);
             if res.just_settled_hidden {
                 settled = true;
             }
@@ -616,12 +765,17 @@ mod tests {
     }
 
     #[test]
-    fn layout_centers_on_monitor_top() {
-        let rt = test_runtime();
+    fn layout_centers_on_monitor_top_and_has_drag_remove_room() {
+        let mut rt = test_runtime();
+        rt.slide_progress = 1.0;
+        rt.hide_state = HideState::Visible;
         let layout = rt.compute_layout();
         let center_x = layout.win_x + layout.win_w / 2;
         assert!((center_x - 960).abs() <= 1);
         assert_eq!(layout.win_y, 0);
-        assert!(layout.shelf_w > 0.0 && layout.shelf_h > 0.0);
+        assert!(
+            layout.win_h as f32
+                > layout.shelf_y + layout.shelf_h + rt.drag_remove_threshold_px()
+        );
     }
 }

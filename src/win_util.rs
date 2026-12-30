@@ -157,6 +157,30 @@ pub fn get_monitor_rect(monitor_index: usize) -> (i32, i32, i32, i32) {
     (0, 0, w, h)
 }
 
+pub fn get_time_sec() -> f64 {
+    static INV_FREQ: std::sync::OnceLock<f64> = std::sync::OnceLock::new();
+    let inv_freq = *INV_FREQ.get_or_init(|| {
+        let mut freq = 0i64;
+        unsafe {
+            windows_sys::Win32::System::Performance::QueryPerformanceFrequency(&mut freq);
+        }
+        if freq > 0 {
+            1.0 / freq as f64
+        } else {
+            0.0
+        }
+    });
+    if inv_freq > 0.0 {
+        let mut count = 0i64;
+        unsafe {
+            windows_sys::Win32::System::Performance::QueryPerformanceCounter(&mut count);
+        }
+        count as f64 * inv_freq
+    } else {
+        get_tick_ms() as f64 * 0.001
+    }
+}
+
 pub fn get_tick_ms() -> u64 {
     unsafe { windows_sys::Win32::System::SystemInformation::GetTickCount64() }
 }

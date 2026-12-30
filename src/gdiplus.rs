@@ -100,6 +100,14 @@ extern "system" {
         x2: f32,
         y2: f32,
     ) -> GpStatus;
+    pub fn GdipFillEllipse(
+        graphics: *mut GpGraphics,
+        brush: *mut GpBrush,
+        x: f32,
+        y: f32,
+        width: f32,
+        height: f32,
+    ) -> GpStatus;
 
     pub fn GdipCreateBitmapFromScan0(
         width: i32,
@@ -145,17 +153,6 @@ extern "system" {
     pub fn GdipDeleteStringFormat(format: *mut GpStringFormat) -> GpStatus;
     pub fn GdipSetStringFormatAlign(format: *mut GpStringFormat, align: i32) -> GpStatus;
     pub fn GdipSetStringFormatLineAlign(format: *mut GpStringFormat, align: i32) -> GpStatus;
-    pub fn GdipMeasureString(
-        graphics: *mut GpGraphics,
-        string: *const u16,
-        length: i32,
-        font: *const GpFont,
-        layout_rect: *const RectF,
-        string_format: *const GpStringFormat,
-        bounding_box: *mut RectF,
-        codepoints_fitted: *mut i32,
-        lines_filled: *mut i32,
-    ) -> GpStatus;
     pub fn GdipDrawString(
         graphics: *mut GpGraphics,
         string: *const u16,
@@ -297,7 +294,7 @@ impl LayeredSurface {
         self.bits
     }
 
-    pub fn commit_to_window(&self, hwnd: HWND, x: i32, y: i32) {
+    pub fn commit_to_window(&self, hwnd: HWND, x: i32, y: i32, master_alpha: u8) {
         if self.hdc.is_null() || self.width <= 0 || self.height <= 0 {
             return;
         }
@@ -310,7 +307,7 @@ impl LayeredSurface {
         let blend = BLENDFUNCTION {
             BlendOp: AC_SRC_OVER as u8,
             BlendFlags: 0,
-            SourceConstantAlpha: 255,
+            SourceConstantAlpha: master_alpha,
             AlphaFormat: AC_SRC_ALPHA as u8,
         };
         unsafe {

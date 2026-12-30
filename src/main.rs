@@ -6,6 +6,7 @@ mod dock;
 mod gdiplus;
 mod icon;
 mod render;
+mod settings_ui;
 mod shortcut;
 mod tray;
 mod win_util;
