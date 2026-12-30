@@ -50,7 +50,7 @@ dependencies = [
 
 [[package]]
 name = "rust-dock"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "serde",
  "toml",

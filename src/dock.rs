@@ -457,6 +457,11 @@ impl DockRuntime {
         DRAG_REMOVE_OFFSET_PX * self.dpi_scale
     }
 
+    pub fn should_remove_at_y(&self, layout: &DockLayout, local_y: f32) -> bool {
+        let shelf_bottom = layout.shelf_y + layout.shelf_h + layout.y_offset;
+        local_y > shelf_bottom + self.drag_remove_threshold_px()
+    }
+
     pub fn is_cursor_in_trigger_zone(
         &self,
         layout: &DockLayout,
@@ -777,5 +782,20 @@ mod tests {
             layout.win_h as f32
                 > layout.shelf_y + layout.shelf_h + rt.drag_remove_threshold_px()
         );
+    }
+
+    #[test]
+    fn drag_remove_threshold_triggers_and_removes_item() {
+        let mut rt = test_runtime();
+        rt.slide_progress = 1.0;
+        rt.hide_state = HideState::Visible;
+        let layout = rt.compute_layout();
+        let shelf_bottom = layout.shelf_y + layout.shelf_h + layout.y_offset;
+        assert!(!rt.should_remove_at_y(&layout, shelf_bottom + 10.0));
+        assert!(rt.should_remove_at_y(&layout, shelf_bottom + rt.drag_remove_threshold_px() + 1.0));
+        let orig = rt.config.items.len();
+        let removed = rt.remove_item(0);
+        assert!(removed.is_some());
+        assert_eq!(rt.config.items.len(), orig - 1);
     }
 }

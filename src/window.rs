@@ -24,7 +24,7 @@ use std::ptr;
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::HiDpi::GetDpiForSystem;
-use windows_sys::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture};
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetCapture, ReleaseCapture, SetCapture};
 use windows_sys::Win32::UI::Shell::{DragAcceptFiles, DragFinish, DragQueryFileW, DragQueryPoint, HDROP};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     ChangeWindowMessageFilterEx, CreateWindowExW, DefWindowProcW, DestroyWindow, GetCursorPos,
@@ -292,7 +292,7 @@ impl DockApp {
 
     fn handle_mouse_move(&mut self, local_x: f32, local_y: f32) {
         let layout = self.runtime.compute_layout();
-        let remove_thresh = self.runtime.drag_remove_threshold_px();
+        let should_remove = self.runtime.should_remove_at_y(&layout, local_y);
         let dpi_scale = self.runtime.dpi_scale;
 
         if let Some(drag) = self.runtime.drag_state.as_mut() {
@@ -307,7 +307,7 @@ impl DockApp {
             }
             if drag.active {
                 let shelf_bottom = layout.shelf_y + layout.shelf_h + layout.y_offset;
-                drag.will_remove = local_y > shelf_bottom + remove_thresh;
+                drag.will_remove = should_remove;
 
                 // Only reorder horizontally while near the dock bar so pulling straight down
                 // to remove does not accidentally shuffle neighbors first.
@@ -360,14 +360,20 @@ impl DockApp {
         }
     }
 
-    fn handle_lbutton_up(&mut self) {
-        unsafe { ReleaseCapture() };
-        let Some(drag) = self.runtime.drag_state.take() else {
+    fn finish_lbutton_up(&mut self, drag: Option<DragState>, local_x: f32, local_y: f32) {
+        let Some(drag) = drag else {
             return;
         };
 
-        if drag.active {
-            if drag.will_remove && !self.runtime.config.dock.lock_items {
+        let layout = self.runtime.compute_layout();
+        let dist = (local_x - drag.start_x).hypot(local_y - drag.start_y);
+        let is_drag = drag.active
+            || (!self.runtime.config.dock.lock_items && dist >= DRAG_START_THRESHOLD_PX);
+
+        if is_drag {
+            let should_remove =
+                drag.will_remove || self.runtime.should_remove_at_y(&layout, local_y);
+            if should_remove && !self.runtime.config.dock.lock_items {
                 self.runtime.remove_item(drag.item_index);
             }
             self.save_config();
@@ -587,6 +593,21 @@ unsafe extern "system" fn wnd_proc(
     if ptr.is_null() {
         return DefWindowProcW(hwnd, msg, wparam, lparam);
     }
+
+    // Handle WM_LBUTTONUP before borrowing `&mut DockApp` because `ReleaseCapture()`
+    // synchronously dispatches `WM_CAPTURECHANGED` on the same thread. Taking `drag_state`
+    // first ensures it is not wiped out before removal runs and avoids aliasing UB.
+    if msg == WM_LBUTTONUP {
+        let lx = signed_loword(lparam);
+        let ly = signed_hiword(lparam);
+        let drag = (*ptr).runtime.drag_state.take();
+        if GetCapture() == hwnd {
+            ReleaseCapture();
+        }
+        (*ptr).finish_lbutton_up(drag, lx, ly);
+        return 0;
+    }
+
     let app = &mut *ptr;
 
     match msg {
@@ -610,13 +631,10 @@ unsafe extern "system" fn wnd_proc(
             app.handle_lbutton_down(signed_loword(lparam), signed_hiword(lparam));
             0
         }
-        WM_LBUTTONUP => {
-            app.handle_lbutton_up();
-            0
-        }
         WM_CAPTURECHANGED => {
-            app.runtime.drag_state = None;
-            app.redraw();
+            if app.runtime.drag_state.take().is_some() {
+                app.redraw();
+            }
             0
         }
         WM_RBUTTONUP => {

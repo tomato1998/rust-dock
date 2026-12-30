@@ -37,12 +37,12 @@ An ultra-lightweight RocketDock-inspired Windows desktop dock built with pure **
 ## 安装与使用 / Installation
 
 ### 方式 1：安装/卸载程序（推荐）
-前往 [GitHub Releases](https://github.com/tomato1998/rust-dock/releases/latest) 下载 `RustDock-Setup-0.2.0-x64.exe`：
+前往 [GitHub Releases](https://github.com/tomato1998/rust-dock/releases/latest) 下载 `RustDock-Setup-0.2.1-x64.exe`：
 - 双击按向导安装，可勾选创建桌面快捷方式及开机自启。
 - 在 Windows「设置 → 应用」或开始菜单中的 `Uninstall RustDock` 可完整卸载（同时自动移除开机自启注册表项）。
 
 ### 方式 2：便携版（免安装）
-下载 `RustDock-0.2.0-portable-x64.zip` 解压即可运行。若在 `rust-dock.exe` 同目录放置 `config.toml`（可将压缩包内 `config.example.toml` 重命名为 `config.toml`），将自动启用便携模式。
+下载 `RustDock-0.2.1-portable-x64.zip` 解压即可运行。若在 `rust-dock.exe` 同目录放置 `config.toml`（可将压缩包内 `config.example.toml` 重命名为 `config.toml`），将自动启用便携模式。
 
 ### 方式 3：从源码编译
 需要 Rust 工具链（推荐 `x86_64-pc-windows-gnu`，无需安装 Visual Studio C++ Build Tools）：
